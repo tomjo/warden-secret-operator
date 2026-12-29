@@ -26,12 +26,14 @@ use tokio::time::Duration;
 
 use crate::bw::{WardenClientWrapper, WardenCommandError};
 use crate::crd::{
-    get_api_version, get_kind, ApplyCondition, WardenSecret, WardenSecretStatus, ConditionStatus, ConditionType,
+    get_api_version, get_kind, ApplyCondition, ConditionStatus, ConditionType, WardenSecret,
+    WardenSecretStatus,
 };
 
 mod bw;
 mod conversion;
 mod crd;
+mod logging;
 mod webserver;
 
 const BW_OPERATOR_ENV_PREFIX: &'static str = "BW_OPERATOR";
@@ -47,7 +49,7 @@ const DEFAULT_NOOP_REQUEUE_DELAY: u64 = 300;
 // TODO exponential backoff on error
 #[tokio::main]
 async fn main() {
-    tracing_subscriber::fmt::init();
+    logging::init();
 
     let config: Config = Config::builder()
         .add_source(config::File::with_name(
@@ -55,7 +57,12 @@ async fn main() {
         ))
         .add_source(config::Environment::with_prefix(BW_OPERATOR_ENV_PREFIX))
         .build()
-        .expect("Could not initialize config");
+        .unwrap_or_else(|err| {
+            panic!(
+                "Could not initialize config: {}",
+                logging::describe_config_error(&err)
+            )
+        });
 
     webserver::spawn(&config);
 
@@ -81,15 +88,8 @@ async fn main() {
         .run(reconcile, on_error, context)
         .for_each(|reconciliation_result| async move {
             match reconciliation_result {
-                Ok(warden_secret_resource) => {
-                    trace!(
-                        "Reconciliation successful. Resource: {:?}",
-                        warden_secret_resource
-                    );
-                }
-                Err(reconciliation_err) => {
-                    error!("Reconciliation error: {:?}", reconciliation_err)
-                }
+                Ok((warden_secret, _)) => debug!("Reconciled {}", warden_secret),
+                Err(err) => error!("{}", logging::describe_controller_error(&err)),
             }
         })
         .await;
@@ -147,9 +147,8 @@ async fn reconcile(
 
     return match determine_action(&warden_secret) {
         WardenSecretAction::Create => {
-            debug!("Creating WardenSecret: {}", name);
-            let warden_secret_api: Api<WardenSecret> =
-                Api::namespaced(client.clone(), &namespace);
+            debug!("Creating WardenSecret {}/{}", namespace, name);
+            let warden_secret_api: Api<WardenSecret> = Api::namespaced(client.clone(), &namespace);
             let mut status = WardenSecretStatus {
                 start_time: Some(Timestamp::now().to_string()),
                 conditions: vec![ApplyCondition {
@@ -184,12 +183,10 @@ async fn reconcile(
                 context,
             )
             .await?;
-            info!("Created WardenSecret {:?}", warden_secret);
             Ok(Action::requeue(Duration::from_secs(10)))
         }
         WardenSecretAction::Update => {
-            let warden_secret_api: Api<WardenSecret> =
-                Api::namespaced(client.clone(), &namespace);
+            let warden_secret_api: Api<WardenSecret> = Api::namespaced(client.clone(), &namespace);
             let status = warden_secret_api
                 .get_status(&name)
                 .await?
@@ -219,7 +216,6 @@ async fn reconcile(
                 context,
             )
             .await?;
-            info!("Updated WardenSecret {:?}", warden_secret);
             Ok(Action::requeue(Duration::from_secs(10)))
         }
         WardenSecretAction::Delete => {
@@ -250,8 +246,7 @@ async fn update_secret_with_vault_secrets(
     let mutex_guard_fut = context.bw_client.lock();
     let mut bw_client: MutexGuard<WardenClientWrapper> = mutex_guard_fut.await;
     let fields_result = bw_client.fetch_item_fields(warden_secret.spec.item.to_owned());
-    let attachments_result =
-        bw_client.fetch_item_attachments(warden_secret.spec.item.to_owned());
+    let attachments_result = bw_client.fetch_item_attachments(warden_secret.spec.item.to_owned());
     if fields_result.is_ok() && attachments_result.is_ok() {
         let secret_api: Api<Secret> = Api::namespaced(client.clone(), &namespace);
         let string_secrets: BTreeMap<String, String> = fields_result.unwrap();
@@ -287,6 +282,7 @@ async fn update_secret_with_vault_secrets(
                 annotations,
             )
             .await?;
+            info!("Updated Secret {}/{}", namespace, name);
         } else {
             create_secret(
                 secret_api,
@@ -300,6 +296,7 @@ async fn update_secret_with_vault_secrets(
                 annotations,
             )
             .await?;
+            info!("Created Secret {}/{}", namespace, name);
         }
         update_status(&warden_secret_api, &name, status, None).await?;
     } else {
@@ -318,6 +315,7 @@ async fn update_secret_with_vault_secrets(
         if fields_result.is_err() {
             error(
                 &warden_secret_api,
+                &namespace,
                 &name,
                 status,
                 fields_result.err().unwrap(),
@@ -326,6 +324,7 @@ async fn update_secret_with_vault_secrets(
         } else if attachments_result.is_err() {
             error(
                 &warden_secret_api,
+                &namespace,
                 &name,
                 status,
                 attachments_result.err().unwrap(),
@@ -388,11 +387,15 @@ fn update_ready_condition(
 
 async fn error(
     warden_secret_api: &Api<WardenSecret>,
+    namespace: &String,
     name: &String,
     status: WardenSecretStatus,
     err: WardenCommandError,
 ) -> Result<(), Error> {
-    error!("{}", err.to_string());
+    error!(
+        "Could not fetch the vault item for WardenSecret {}/{}: {}",
+        namespace, name, err
+    );
     update_status(&warden_secret_api, &name, status, Some(err)).await?;
     Ok(())
 }
@@ -414,10 +417,7 @@ fn determine_action(warden_secret: &WardenSecret) -> WardenSecretAction {
     };
 }
 
-pub async fn add_finalizer(
-    api: &Api<WardenSecret>,
-    name: &str,
-) -> Result<WardenSecret, Error> {
+pub async fn add_finalizer(api: &Api<WardenSecret>, name: &str) -> Result<WardenSecret, Error> {
     let finalizer: Value = json!({
         "metadata": {
             "finalizers": ["wardensecrets.tomjo.net/finalizer.secret"]
@@ -569,29 +569,21 @@ pub async fn delete_secret(client: Client, name: &str, namespace: &str) -> Resul
     Ok(())
 }
 
+// The error itself is logged from the results of the controller.
 fn on_error(
-    warden_secret: Arc<WardenSecret>,
-    error: &Error,
+    _warden_secret: Arc<WardenSecret>,
+    _error: &Error,
     _context: Arc<ContextData>,
 ) -> Action {
-    error!(
-        "Reconciliation error:\n{:?}.\n{:?}",
-        error, warden_secret
-    );
     Action::requeue(Duration::from_secs(5))
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("Kubernetes reported error: {source}")]
+    #[error("{}", logging::describe_kube_error(source))]
     KubeError {
         #[from]
         source: kube::Error,
-    },
-    #[error("Serde error: {source}")]
-    SerdeError {
-        #[from]
-        source: serde_json::Error,
     },
     #[error("Invalid WardenSecret CRD: {0}")]
     UserInputError(String),

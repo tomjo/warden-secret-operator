@@ -68,7 +68,6 @@ fn convert(mut request_obj: Value, desired_api_version: &str) -> Result<Value, S
             "AlreadyAtDesiredAPIVersion",
         ));
     }
-    let orig_req_obj = request_obj.to_string();
     match desired_api_version {
         "tomjo.net/v1" => match current_api_version.as_str() {
             "tomjo.net/v2" => {
@@ -92,12 +91,10 @@ fn convert(mut request_obj: Value, desired_api_version: &str) -> Result<Value, S
                         }
                     }
                 }
-                trace!(
-                    "converting {} to {} | req: {} resp: {}",
-                    current_api_version,
+                trace_conversion(
+                    &request_obj,
+                    current_api_version.as_str(),
                     desired_api_version,
-                    orig_req_obj,
-                    request_obj
                 );
                 Ok(request_obj)
             }
@@ -137,12 +134,10 @@ fn convert(mut request_obj: Value, desired_api_version: &str) -> Result<Value, S
                         }
                     }
                 }
-                trace!(
-                    "converting {} to {} | req: {} resp: {}",
-                    current_api_version,
+                trace_conversion(
+                    &request_obj,
+                    current_api_version.as_str(),
                     desired_api_version,
-                    orig_req_obj,
-                    request_obj
                 );
                 Ok(request_obj)
             }
@@ -160,6 +155,17 @@ fn convert(mut request_obj: Value, desired_api_version: &str) -> Result<Value, S
             "UnsupportedAPIVersion",
         )),
     }
+}
+
+fn trace_conversion(object: &Value, from: &str, to: &str) {
+    let metadata = &object["metadata"];
+    trace!(
+        "Converting WardenSecret {}/{} from {} to {}",
+        metadata["namespace"].as_str().unwrap_or_default(),
+        metadata["name"].as_str().unwrap_or_default(),
+        from,
+        to
+    );
 }
 
 fn conv_status_to_bool(status: &Value) -> Value {
@@ -199,7 +205,10 @@ mod tests {
         let response = router().oneshot(request).await.unwrap();
         let status = response.status();
         let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
     }
 
     fn review(desired: &str, objects: Vec<Value>) -> String {
@@ -227,8 +236,12 @@ mod tests {
 
     #[tokio::test]
     async fn converts_v2_to_v1() {
-        let (status, body) =
-            send("POST", "/crdconvert", review("tomjo.net/v1", vec![v2_object("a")])).await;
+        let (status, body) = send(
+            "POST",
+            "/crdconvert",
+            review("tomjo.net/v1", vec![v2_object("a")]),
+        )
+        .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["response"]["uid"], "u1");
         assert_eq!(body["response"]["result"]["status"], "Success");
@@ -263,8 +276,12 @@ mod tests {
 
     #[tokio::test]
     async fn reports_unsupported_version_and_missing_request() {
-        let (status, body) =
-            send("POST", "/crdconvert", review("tomjo.net/v9", vec![v2_object("a")])).await;
+        let (status, body) = send(
+            "POST",
+            "/crdconvert",
+            review("tomjo.net/v9", vec![v2_object("a")]),
+        )
+        .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["response"]["result"]["status"], "Failure");
 
@@ -277,8 +294,12 @@ mod tests {
     #[tokio::test]
     async fn accepts_requests_over_two_megabytes() {
         let name = "a".repeat(3 * 1024 * 1024);
-        let (status, _) =
-            send("POST", "/crdconvert", review("tomjo.net/v1", vec![v2_object(&name)])).await;
+        let (status, _) = send(
+            "POST",
+            "/crdconvert",
+            review("tomjo.net/v1", vec![v2_object(&name)]),
+        )
+        .await;
         assert_eq!(status, StatusCode::OK);
     }
 
