@@ -1,24 +1,42 @@
-ARG DEBIAN_VERSION=trixie-20231218-slim
+# The build stages run on the machine that builds and cross-compile when the target is another architecture.
+# Keep the Rust version the same as in rust-toolchain.toml.
+FROM --platform=$BUILDPLATFORM rust:1.98.1-slim-trixie@sha256:4cd829461bd5c4d511c32e269da9cb8929223b666519d8004e35fc8d1d771ab7 AS rust
 
-FROM debian:${DEBIAN_VERSION}
+# One stage per architecture, because the names differ. On a machine of the same architecture these are the normal
+# compiler and target.
+FROM rust AS rust-amd64
+ENV CARGO_BUILD_TARGET=x86_64-unknown-linux-gnu \
+    CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=x86_64-linux-gnu-gcc \
+    COMPILER_PACKAGES="gcc-x86-64-linux-gnu libc6-dev-amd64-cross"
 
-ARG BW_VERSION=2023.12.1
-ENV BW_VERSION ${BW_VERSION}
-ARG BW_CLI_SHA=ffea2c76c026a741ee6b7fe17e7385d4fe16e46edfd0cf685db2a50ca1d7b1e2
-ENV BW_CLI_SHA ${BW_CLI_SHA}
+FROM rust AS rust-arm64
+ENV CARGO_BUILD_TARGET=aarch64-unknown-linux-gnu \
+    CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
+    COMPILER_PACKAGES="gcc-aarch64-linux-gnu libc6-dev-arm64-cross"
 
+FROM rust-${TARGETARCH} AS build
 RUN apt-get update \
-    && apt-get install -y curl wget jq zip unzip libsecret-1-0 \
+    && apt-get install -y --no-install-recommends ${COMPILER_PACKAGES} \
     && rm -rf /var/lib/apt/lists/* \
-    && groupadd -r bw \
-    && useradd --create-home -u 200000 -r -g bw bw \
-    && wget https://github.com/bitwarden/clients/releases/download/cli-v${BW_VERSION}/bw-linux-${BW_VERSION}.zip -O bw.zip \
-    && echo "${BW_CLI_SHA} bw.zip" | sha256sum --check - \
-    && unzip -q bw.zip && chmod +x bw && mv bw /usr/bin/bw
+    && rustup target add ${CARGO_BUILD_TARGET}
+WORKDIR /build
 
-USER 200000
+# Build the dependencies with an empty program first, so that this layer is reused until they change.
+COPY Cargo.toml Cargo.lock ./
+RUN mkdir src \
+    && echo 'fn main() {}' > src/main.rs \
+    && cargo build --release --locked
 
-COPY /target/release/warden-secret-operator /warden-secret-operator
+# Cargo looks at the modification time, and that of the real file can be older than the empty program.
+COPY src src
+RUN touch src/main.rs \
+    && cargo build --release --locked \
+    && cp target/${CARGO_BUILD_TARGET}/release/warden-secret-operator /warden-secret-operator
 
+# Has glibc of the same Debian release as the build stage and CA certificates, but no shell.
+FROM gcr.io/distroless/cc-debian13:latest@sha256:d3060f1f46d2e4b2e11b5dfc1244df4402ec9f3e3cc2ecca5eae6bd1ee76890a
+COPY --from=build /warden-secret-operator /warden-secret-operator
+# Without a group this would be the root group.
+USER 200000:200000
 WORKDIR /
 CMD ["/warden-secret-operator"]

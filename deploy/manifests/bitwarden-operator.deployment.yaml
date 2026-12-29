@@ -31,5 +31,13 @@ spec:
             - containerPort: 8080
               name: web
               protocol: TCP
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            seccompProfile:
+              type: RuntimeDefault
       serviceAccountName: warden-secret-operator
       terminationGracePeriodSeconds: 30

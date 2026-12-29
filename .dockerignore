@@ -1,2 +1,5 @@
-.idea
-target/debug
+# Only what the Dockerfile copies
+*
+!Cargo.toml
+!Cargo.lock
+!src
