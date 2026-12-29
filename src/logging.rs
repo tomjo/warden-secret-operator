@@ -89,6 +89,17 @@ pub fn describe_kube_error(err: &kube::Error) -> String {
     }
 }
 
+/// Describes an error of creating, changing or deleting a Secret. The message of the API is always
+/// left out, because an admission webhook or policy writes it and can quote a value.
+pub fn describe_secret_write_error(err: &kube::Error) -> String {
+    match err {
+        kube::Error::Api(status) => {
+            format!("Kubernetes API error {} {}", status.code, status.reason)
+        }
+        err => describe_kube_error(err),
+    }
+}
+
 /// The error with its causes, such as "connection refused". Causes that the text already contains
 /// are not repeated.
 fn with_causes(err: &kube::Error) -> String {
@@ -222,6 +233,10 @@ mod tests {
         assert_eq!(
             describe_kube_error(&api_error(403, "Forbidden")),
             "Kubernetes API error 403 Forbidden: about hunter2"
+        );
+        assert_eq!(
+            crate::Error::WriteSecretError(api_error(403, "Forbidden")).to_string(),
+            "Could not write the Secret: Kubernetes API error 403 Forbidden"
         );
         let err = serde_json::from_str::<u8>("\"hunter2\"").unwrap_err();
         assert!(err.to_string().contains("hunter2"), "{err}");
