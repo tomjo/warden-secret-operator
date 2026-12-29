@@ -23,4 +23,12 @@ config = "0.15"
 const_format = "0.2"
 secstr = "0.5"
 tempfile = "3"
-warp = { version = "0.3", features = ["tls"] }
+
+# Web server for the CRD conversion webhook
+axum = { version = "0.8", default-features = false, features = ["http1", "http2", "json", "tokio"] }
+axum-server = { version = "0.9", features = ["tls-rustls-no-provider"] }
+
+[dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-manual-roots"] }
+tower = { version = "0.5", features = ["util"] }
