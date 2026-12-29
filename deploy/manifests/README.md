@@ -10,6 +10,6 @@ You will need to supply your own secret named warden-secret-operator containing 
 - `BW_OPERATOR_USER`: Bitwarden user
 - `BW_OPERATOR_PASS`: Bitwarden password
 
-You can optionally supply your own configmap containing following keys or a valid configuration file, you will have to add it to the deployment yourselves:
-- `BW_OPERATOR_URL`: URL of your Bitwarden instance
-- `BW_OPERATOR_ORGANIZATION`: UUID of your Bitwarden organization
+Add the following keys to the configmap in this directory, or mount a configuration file as `/config/config.toml`:
+- `BW_OPERATOR_URL`: URL of your Bitwarden instance. Without it the operator uses https://vault.bitwarden.com
+- `BW_OPERATOR_ORGANIZATION`: UUID of your Bitwarden organization (optional)

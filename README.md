@@ -30,6 +30,9 @@ It should be named `config` appended with one of the supported extensions (e.g. 
 
 It should be placed in `config/`, this default path is overrideable with the environment variable `BW_OPERATOR_CONFIG`.
 
+The file is optional: without one, the operator uses only environment variables. If `BW_OPERATOR_CONFIG` is set, the file must exist.
+Set at least `url`, `user` and `pass`, because without `url` the operator uses the Bitwarden cloud.
+
 ##### Example
 ```toml
 url = "https://bitwarden.example.com"

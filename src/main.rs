@@ -4,6 +4,8 @@ extern crate log;
 use std::borrow::ToOwned;
 use std::collections::BTreeMap;
 use std::env;
+use std::io::ErrorKind;
+use std::path::Path;
 use std::sync::Arc;
 
 use config::Config;
@@ -55,8 +57,9 @@ async fn main() {
     logging::init();
 
     let config: Config = Config::builder()
-        .add_source(config::File::with_name(
-            &env::var(ENV_CONFIG_PATH).unwrap_or(DEFAULT_CONFIG_PATH.to_owned()),
+        .add_source(config_file(
+            env::var(ENV_CONFIG_PATH).ok(),
+            DEFAULT_CONFIG_PATH,
         ))
         .add_source(config::Environment::with_prefix(BW_OPERATOR_ENV_PREFIX))
         .build()
@@ -169,6 +172,32 @@ fn owner_of(secret: &ObjectMeta) -> Option<(String, ObjectRef<WardenSecret>)> {
     })?;
     let warden_secret = ObjectRef::new(&owner.name).within(secret.namespace.as_deref()?);
     Some((owner.uid.clone(), warden_secret))
+}
+
+/// The file at the default path is optional. One that is there but cannot be read stays an error:
+/// ignoring it could send the password to the default server.
+fn config_file(path: Option<String>, default: &str) -> impl config::Source {
+    let required = path.is_some() || may_exist(Path::new(default));
+    if !required {
+        info!("There is no configuration file, using only environment variables");
+    }
+    config::File::with_name(path.as_deref().unwrap_or(default)).required(required)
+}
+
+/// Whether there is a file with this name and any extension, or no way to know.
+fn may_exist(path: &Path) -> bool {
+    let Some(directory) = path.parent() else {
+        return true;
+    };
+    match std::fs::read_dir(directory) {
+        Ok(mut files) => files.any(|file| {
+            file.map_or(true, |file| {
+                Path::new(&file.file_name()).file_stem() == path.file_name()
+            })
+        }),
+        // Also not found if the directory is a link to nothing, but then a file was intended.
+        Err(err) => err.kind() != ErrorKind::NotFound || directory.is_symlink(),
+    }
 }
 
 /// Reads a setting in whole seconds.
@@ -586,6 +615,37 @@ mod tests {
         assert_eq!(owner_of(&secret("tomjo.net/v2", "Other")), None);
         assert_eq!(owner_of(&secret("other.net/v2", "WardenSecret")), None);
         assert_eq!(owner_of(&ObjectMeta::default()), None);
+    }
+
+    #[test]
+    fn only_a_missing_default_config_file_is_ignored() {
+        let directory = tempfile::tempdir().unwrap();
+        let default = directory.path().join("config");
+        let default = default.to_str().unwrap();
+        let read = |path: Option<&str>| {
+            Config::builder()
+                .add_source(config_file(path.map(ToOwned::to_owned), default))
+                .build()
+        };
+        std::fs::write(directory.path().join("other.toml"), "url = 'other'").unwrap();
+        assert!(read(None).unwrap().get_string("url").is_err());
+        assert!(read(Some(default)).is_err());
+
+        let file = directory.path().join("config.toml");
+        std::fs::write(&file, "url = 'mine'").unwrap();
+        for path in [None, Some(default)] {
+            assert_eq!(read(path).unwrap().get_string("url").unwrap(), "mine");
+        }
+        std::fs::write(&file, "not valid").unwrap();
+        assert!(read(None).is_err());
+        // A link to nothing, as an example of a file that cannot be read.
+        std::fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink("nothing", &file).unwrap();
+        assert!(read(None).is_err());
+
+        assert!(!may_exist(&directory.path().join("missing/config")));
+        std::os::unix::fs::symlink("nothing", directory.path().join("link")).unwrap();
+        assert!(may_exist(&directory.path().join("link/config")));
     }
 
     #[test]
