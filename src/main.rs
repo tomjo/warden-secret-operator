@@ -19,19 +19,19 @@ use kube::Resource;
 use kube::ResourceExt;
 use kube::{client::Client, runtime::controller::Action, runtime::Controller, Api};
 use serde_json::{json, Value};
-use tokio::sync::{Mutex, MutexGuard};
+use tokio::sync::Mutex;
 use tokio::time::Duration;
 
-use crate::bw::{WardenClientWrapper, WardenCommandError};
 use crate::crd::{
     get_api_version, get_kind, ApplyCondition, ConditionStatus, ConditionType, WardenSecret,
     WardenSecretStatus,
 };
+use crate::vault::{Item, VaultClient, VaultError};
 
-mod bw;
 mod conversion;
 mod crd;
 mod logging;
+mod vault;
 mod webserver;
 
 const BW_OPERATOR_ENV_PREFIX: &'static str = "BW_OPERATOR";
@@ -64,15 +64,14 @@ async fn main() {
 
     webserver::spawn(&config);
 
-    let bw_client = WardenClientWrapper::new(&config);
+    let vault = Mutex::new(VaultClient::new(&config));
 
     let kubernetes_client: Client = Client::try_default()
         .await
         .expect("Expected a valid KUBECONFIG environment variable.");
 
     let api: Api<WardenSecret> = Api::all(kubernetes_client.clone());
-    let bw_mutex = Mutex::new(bw_client);
-    let context: Arc<ContextData> = Arc::new(ContextData::new(kubernetes_client.clone(), bw_mutex));
+    let context: Arc<ContextData> = Arc::new(ContextData::new(kubernetes_client.clone(), vault));
 
     setup_periodic_vault_sync(context.clone(), Duration::from_secs(300));
 
@@ -99,27 +98,22 @@ fn setup_periodic_vault_sync(context: Arc<ContextData>, period: Duration) {
 
         loop {
             interval.tick().await;
-            let mutex_guard_fut = context.bw_client.lock();
-            let mut bw_client: MutexGuard<WardenClientWrapper> = mutex_guard_fut.await;
             debug!("Syncing vault");
-            let result = bw_client.sync();
-            if result.is_err() {
-                error!("Could not sync vault: {}", result.err().unwrap());
-                bw_client.reset();
+            if let Err(err) = context.vault.lock().await.sync().await {
+                error!("Could not sync vault: {}", err);
             }
-            drop(bw_client);
         }
     });
 }
 
 struct ContextData {
     client: Client,
-    bw_client: Mutex<WardenClientWrapper>,
+    vault: Mutex<VaultClient>,
 }
 
 impl ContextData {
-    pub fn new(client: Client, bw_client: Mutex<WardenClientWrapper>) -> Self {
-        ContextData { client, bw_client }
+    pub fn new(client: Client, vault: Mutex<VaultClient>) -> Self {
+        ContextData { client, vault }
     }
 }
 
@@ -241,95 +235,82 @@ async fn update_secret_with_vault_secrets(
     mut status: WardenSecretStatus,
     context: Arc<ContextData>,
 ) -> Result<(), Error> {
-    let mutex_guard_fut = context.bw_client.lock();
-    let mut bw_client: MutexGuard<WardenClientWrapper> = mutex_guard_fut.await;
-    let fields_result = bw_client.fetch_item_fields(warden_secret.spec.item.to_owned());
-    let attachments_result = bw_client.fetch_item_attachments(warden_secret.spec.item.to_owned());
-    if fields_result.is_ok() && attachments_result.is_ok() {
-        let secret_api: Api<Secret> = Api::namespaced(client.clone(), &namespace);
-        let string_secrets: BTreeMap<String, String> = fields_result.unwrap();
-        let secrets: BTreeMap<String, ByteString> = attachments_result.unwrap();
+    let item = context
+        .vault
+        .lock()
+        .await
+        .fetch_item(&warden_secret.spec.item)
+        .await;
+    match item {
+        Ok(Item {
+            fields: string_secrets,
+            attachments: secrets,
+        }) => {
+            let secret_api: Api<Secret> = Api::namespaced(client.clone(), &namespace);
 
-        let owner_ref = create_owner_ref_for(&warden_secret)?;
+            let owner_ref = create_owner_ref_for(&warden_secret)?;
 
-        let labels: BTreeMap<String, String> = warden_secret
-            .metadata
-            .labels
-            .clone()
-            .unwrap_or(BTreeMap::new());
-        let annotations: BTreeMap<String, String> = warden_secret
-            .metadata
-            .annotations
-            .clone()
-            .unwrap_or(BTreeMap::new());
+            let labels: BTreeMap<String, String> = warden_secret
+                .metadata
+                .labels
+                .clone()
+                .unwrap_or(BTreeMap::new());
+            let annotations: BTreeMap<String, String> = warden_secret
+                .metadata
+                .annotations
+                .clone()
+                .unwrap_or(BTreeMap::new());
 
-        let existing_secret = secret_api.get_opt(&name).await?;
-        if existing_secret.is_some() {
-            let secret = existing_secret.unwrap();
-            let mut owner_references: Vec<OwnerReference> =
-                secret.metadata.owner_references.unwrap_or(vec![]);
-            add_or_update_owner_ref(&mut owner_references, owner_ref);
-            merge_secret(
-                secret_api,
-                owner_references,
-                &name,
-                &warden_secret.spec.type_,
-                string_secrets,
-                secrets,
-                labels,
-                annotations,
-            )
-            .await?;
-            info!("Updated Secret {}/{}", namespace, name);
-        } else {
-            create_secret(
-                secret_api,
-                owner_ref,
-                &name,
-                &namespace,
-                &warden_secret.spec.type_,
-                string_secrets,
-                secrets,
-                labels,
-                annotations,
-            )
-            .await?;
-            info!("Created Secret {}/{}", namespace, name);
+            let existing_secret = secret_api.get_opt(&name).await?;
+            if existing_secret.is_some() {
+                let secret = existing_secret.unwrap();
+                let mut owner_references: Vec<OwnerReference> =
+                    secret.metadata.owner_references.unwrap_or(vec![]);
+                add_or_update_owner_ref(&mut owner_references, owner_ref);
+                merge_secret(
+                    secret_api,
+                    owner_references,
+                    &name,
+                    &warden_secret.spec.type_,
+                    string_secrets,
+                    secrets,
+                    labels,
+                    annotations,
+                )
+                .await?;
+                info!("Updated Secret {}/{}", namespace, name);
+            } else {
+                create_secret(
+                    secret_api,
+                    owner_ref,
+                    &name,
+                    &namespace,
+                    &warden_secret.spec.type_,
+                    string_secrets,
+                    secrets,
+                    labels,
+                    annotations,
+                )
+                .await?;
+                info!("Created Secret {}/{}", namespace, name);
+            }
+            update_status(&warden_secret_api, &name, status, None).await?;
         }
-        update_status(&warden_secret_api, &name, status, None).await?;
-    } else {
-        status = update_ready_condition(
-            status,
-            ApplyCondition {
-                type_: ConditionType::Ready,
-                status: ConditionStatus::False,
-                last_transition: Timestamp::now().to_string(),
-                message: Some("Failed to fetch item fields or attachments".to_string()),
-                reason: Some("ObtainingSecretsFailed".to_string()),
-            },
-        );
-        patch_status(&warden_secret_api, &name, &status).await?;
+        Err(err) => {
+            status = update_ready_condition(
+                status,
+                ApplyCondition {
+                    type_: ConditionType::Ready,
+                    status: ConditionStatus::False,
+                    last_transition: Timestamp::now().to_string(),
+                    message: Some("Failed to fetch item fields or attachments".to_string()),
+                    reason: Some("ObtainingSecretsFailed".to_string()),
+                },
+            );
+            patch_status(&warden_secret_api, &name, &status).await?;
 
-        if fields_result.is_err() {
-            error(
-                &warden_secret_api,
-                &namespace,
-                &name,
-                status,
-                fields_result.err().unwrap(),
-            )
-            .await?;
-        } else if attachments_result.is_err() {
-            error(
-                &warden_secret_api,
-                &namespace,
-                &name,
-                status,
-                attachments_result.err().unwrap(),
-            )
-            .await?;
+            error(&warden_secret_api, &namespace, &name, status, err).await?;
         }
-        bw_client.reset();
     }
     Ok(())
 }
@@ -388,7 +369,7 @@ async fn error(
     namespace: &String,
     name: &String,
     status: WardenSecretStatus,
-    err: WardenCommandError,
+    err: VaultError,
 ) -> Result<(), Error> {
     error!(
         "Could not fetch the vault item for WardenSecret {}/{}: {}",
@@ -446,7 +427,7 @@ pub async fn update_status(
     warden_secret_api: &Api<WardenSecret>,
     name: &str,
     mut status: WardenSecretStatus,
-    error: Option<WardenCommandError>,
+    error: Option<VaultError>,
 ) -> Result<WardenSecret, Error> {
     for (pos, condition) in status.conditions.iter().enumerate() {
         if condition.type_ == ConditionType::Ready {

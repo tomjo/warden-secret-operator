@@ -1,7 +1,6 @@
 //! Log setup, and error descriptions that never contain secret values.
 
 use std::env;
-use std::error::Error as _;
 
 use config::ConfigError;
 use kube::runtime::{controller, watcher};
@@ -83,17 +82,11 @@ pub fn describe_kube_error(err: &kube::Error) -> String {
             status.code, status.reason, status.message
         ),
         kube::Error::SerdeError(err) => format!(
-            "unexpected response from the Kubernetes API: {} at line {}, column {}",
-            if err.is_data() {
-                "JSON with unexpected content"
-            } else {
-                "not valid JSON"
-            },
-            err.line(),
-            err.column()
+            "unexpected response from the Kubernetes API: {}",
+            describe_json_error(err)
         ),
         kube::Error::Service(_) | kube::Error::HyperError(_) | kube::Error::ReadEvents(_) => {
-            with_causes(err)
+            format!("connection to the Kubernetes API failed: {}", causes(err))
         }
         err => err.to_string(),
     }
@@ -110,14 +103,30 @@ pub fn describe_secret_write_error(err: &kube::Error) -> String {
     }
 }
 
-/// The error with its causes, such as "connection refused". Causes that the text already contains
-/// are not repeated.
-fn with_causes(err: &kube::Error) -> String {
-    let mut text = err.to_string();
+/// Describes why JSON could not be read, without quoting it.
+pub fn describe_json_error(err: &serde_json::Error) -> String {
+    format!(
+        "{} at line {}, column {}",
+        if err.is_data() {
+            "JSON with unexpected content"
+        } else {
+            "not valid JSON"
+        },
+        err.line(),
+        err.column()
+    )
+}
+
+/// The causes of an error, such as "connection refused", without the error itself. Causes that the
+/// text already contains are not repeated.
+pub fn causes(err: &dyn std::error::Error) -> String {
+    let mut text = String::new();
     let mut cause = err.source();
     while let Some(err) = cause {
         let message = err.to_string();
-        if !text.contains(&message) {
+        if text.is_empty() {
+            text = message;
+        } else if !text.contains(&message) {
             text = format!("{text}: {message}");
         }
         cause = err.source();
