@@ -12,9 +12,11 @@ This means the code is probably far from idiomatic, efficient or sane; please su
 
 ### Prerequisites
 
-Depends on the Bitwarden CLI being installed and configured. Jq is used for parsing the output of the CLI.
+A Bitwarden or Vaultwarden account that logs in with an email address and master password. Two-step login is not
+supported. Only Vaultwarden is tested. bitwarden.com may ask for a code by email when a new device logs in, which the
+operator cannot answer; it is a new device after every start.
 
-When using the available container image, all required dependencies are already available.
+The Bitwarden CLI is not needed: the operator uses [rbw](https://github.com/rylos/rbw) as a library.
 
 ### Configuration
 
@@ -41,7 +43,7 @@ where the key is in uppercase and words are separated by underscores.
 
 #### Options
 
-* **bw_path** - path to the bitwarden CLI executable | **Default:** `/usr/bin/bw`
+* **bw_path** - no longer used and ignored
 * **url** - url to bitwarden/vaultwarden instance | **Default:** `https://vault.bitwarden.com`
 * **organization** - bitwarden organization uuid
 * **user** - bitwarden user
@@ -80,6 +82,11 @@ The item field in the spec references the secret in the vault,
 it should be in the format `[collection]/secret` where collection is optional.
 
 All associated fields and attachment of the vault secret will be mapped to the kubernetes secret.
+A field without a value becomes an empty value. Linked fields are not supported and give an error.
+Together, the fields and attachments of an item can be at most 1 MiB, because more does not fit in a Secret.
+
+Vaultwarden itself decides from which address attachments are downloaded: its `DOMAIN` setting, if that is set.
+The operator must be able to reach that address, also when `url` is an address inside the cluster.
 
 ```yaml
 apiVersion: warden-secret-operator.k8s.io/v1alpha1
@@ -90,3 +97,8 @@ spec:
   item: my-collection/my-secret
   type: Opaque
 ```
+
+### Tests
+
+`cargo test` runs the fast tests. `cargo test -- --include-ignored` also runs the tests that start a throwaway
+Vaultwarden, which needs Docker.
