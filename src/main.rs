@@ -1,6 +1,3 @@
-#![feature(proc_macro_hygiene, decl_macro)]
-#![feature(unwrap_infallible)]
-
 #[macro_use]
 extern crate log;
 
@@ -14,7 +11,7 @@ use const_format::formatcp;
 use futures::stream::StreamExt;
 use k8s_openapi::api::core::v1::Secret;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, OwnerReference};
-use k8s_openapi::chrono::Utc;
+use k8s_openapi::jiff::Timestamp;
 use k8s_openapi::ByteString;
 use kube::api::{DeleteParams, Patch, PatchParams, PostParams};
 use kube::runtime::watcher::Config as WatcherConfig;
@@ -197,11 +194,11 @@ async fn reconcile(
             let warden_secret_api: Api<WardenSecret> =
                 Api::namespaced(client.clone(), &namespace);
             let mut status = WardenSecretStatus {
-                start_time: Some(Utc::now().to_rfc3339()),
+                start_time: Some(Timestamp::now().to_string()),
                 conditions: vec![ApplyCondition {
                     type_: ConditionType::Ready,
                     status: ConditionStatus::Unknown,
-                    last_transition: Utc::now().to_rfc3339(),
+                    last_transition: Timestamp::now().to_string(),
                     message: None,
                     reason: None,
                 }],
@@ -214,7 +211,7 @@ async fn reconcile(
                 ApplyCondition {
                     type_: ConditionType::Ready,
                     status: ConditionStatus::True,
-                    last_transition: Utc::now().to_rfc3339(),
+                    last_transition: Timestamp::now().to_string(),
                     message: None,
                     reason: None,
                 },
@@ -248,12 +245,12 @@ async fn reconcile(
                     conditions: vec![ApplyCondition {
                         type_: ConditionType::Ready,
                         status: ConditionStatus::Unknown,
-                        last_transition: Utc::now().to_rfc3339(),
+                        last_transition: Timestamp::now().to_string(),
                         message: None,
                         reason: None,
                     }],
                     observed_generation: warden_secret.meta().generation,
-                    start_time: Some(Utc::now().to_rfc3339()),
+                    start_time: Some(Timestamp::now().to_string()),
                 });
             update_secret_with_vault_secrets(
                 &warden_secret,
@@ -354,7 +351,7 @@ async fn update_secret_with_vault_secrets(
             ApplyCondition {
                 type_: ConditionType::Ready,
                 status: ConditionStatus::False,
-                last_transition: Utc::now().to_rfc3339(),
+                last_transition: Timestamp::now().to_string(),
                 message: Some("Failed to fetch item fields or attachments".to_string()),
                 reason: Some("ObtainingSecretsFailed".to_string()),
             },
@@ -509,7 +506,7 @@ pub async fn update_status(
                 copy.reason = None;
             }
             if copy.status != condition.status {
-                copy.last_transition = Utc::now().to_rfc3339();
+                copy.last_transition = Timestamp::now().to_string();
             }
             status.conditions[pos] = copy;
             return patch_status(warden_secret_api, name, &status).await;
@@ -519,7 +516,7 @@ pub async fn update_status(
         status.conditions.push(ApplyCondition {
             type_: ConditionType::Ready,
             status: ConditionStatus::False,
-            last_transition: Utc::now().to_rfc3339(),
+            last_transition: Timestamp::now().to_string(),
             message: Some("Could not fetch secret".to_string()),
             reason: error.map(|e| e.to_string()),
         });
@@ -528,7 +525,7 @@ pub async fn update_status(
     status.conditions.push(ApplyCondition {
         type_: ConditionType::Ready,
         status: ConditionStatus::True,
-        last_transition: Utc::now().to_rfc3339(),
+        last_transition: Timestamp::now().to_string(),
         message: None,
         reason: None,
     });

@@ -1,8 +1,8 @@
 use std::convert::Infallible;
 
-use k8s_openapi::chrono::Utc;
-use kube::client::Status;
+use k8s_openapi::jiff::Timestamp;
 use kube::core::conversion::{ConversionRequest, ConversionResponse, ConversionReview};
+use kube::core::response::Status;
 use serde_json::{json, Value};
 use warp::{reply, Reply};
 
@@ -110,7 +110,7 @@ fn convert(mut request_obj: Value, desired_api_version: &str) -> Result<Value, S
                 request_obj["status"]["startTime"] = if orig_start_time.is_null() {
                     Value::Null
                 } else {
-                    Value::String(Utc::now().to_rfc3339())
+                    Value::String(Timestamp::now().to_string())
                 };
                 request_obj["status"]
                     .as_object_mut()
