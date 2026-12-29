@@ -39,14 +39,13 @@ mod webserver;
 
 const BW_OPERATOR_ENV_PREFIX: &'static str = "BW_OPERATOR";
 const ENV_CONFIG_PATH: &'static str = formatcp!("{}_CONFIG", BW_OPERATOR_ENV_PREFIX);
-const ENV_NOOP_REQUEUE_DELAY: &'static str =
-    formatcp!("{}_NOOP_REQUEUE_DELAY", BW_OPERATOR_ENV_PREFIX);
 const DEFAULT_CONFIG_PATH: &'static str = "config/config";
-const DEFAULT_NOOP_REQUEUE_DELAY: u64 = 300;
+const DEFAULT_INTERVAL: Duration = Duration::from_secs(300);
+/// Protects the vault server.
+const MIN_SYNC_INTERVAL: Duration = Duration::from_secs(30);
 
 // TODO Watch secret deletion, if owner refs contains a wardensecret, recreate
 // TODO refresh interval in spec (optional) -> default 5min?
-// TODO config option vault sync interval
 #[tokio::main]
 async fn main() {
     logging::init();
@@ -66,6 +65,8 @@ async fn main() {
 
     webserver::spawn(&config);
 
+    let sync_interval = sync_interval(&config);
+    let check_interval = interval(&config, "noop_requeue_delay").max(Duration::from_secs(1));
     let vault = Mutex::new(VaultClient::new(&config));
 
     let kubernetes_client: Client = Client::try_default()
@@ -73,10 +74,14 @@ async fn main() {
         .expect("Expected a valid KUBECONFIG environment variable.");
 
     let api: Api<WardenSecret> = Api::all(kubernetes_client.clone());
-    let context: Arc<ContextData> = Arc::new(ContextData::new(kubernetes_client.clone(), vault));
+    let context: Arc<ContextData> = Arc::new(ContextData::new(
+        kubernetes_client.clone(),
+        vault,
+        check_interval,
+    ));
 
     let (synced, vault_syncs) = mpsc::channel(1);
-    setup_periodic_vault_sync(context.clone(), Duration::from_secs(300), synced);
+    setup_periodic_vault_sync(context.clone(), sync_interval, synced);
 
     // The controller comes from the `kube_runtime` crate and manages the reconciliation process.
     // It requires the following information:
@@ -94,6 +99,27 @@ async fn main() {
             }
         })
         .await;
+}
+
+/// Reads a setting in whole seconds.
+fn interval(config: &Config, name: &str) -> Duration {
+    match config.get::<Option<u64>>(name) {
+        Ok(seconds) => seconds.map_or(DEFAULT_INTERVAL, Duration::from_secs),
+        Err(config::ConfigError::NotFound(_)) => DEFAULT_INTERVAL,
+        Err(_) => panic!("{name} must be a whole number of seconds."),
+    }
+}
+
+fn sync_interval(config: &Config) -> Duration {
+    let interval = interval(config, "sync_interval");
+    if interval < MIN_SYNC_INTERVAL {
+        warn!(
+            "sync_interval is {} s, using the minimum of {} s",
+            interval.as_secs(),
+            MIN_SYNC_INTERVAL.as_secs()
+        );
+    }
+    interval.max(MIN_SYNC_INTERVAL)
 }
 
 /// Sends a message after each successful sync, to compare all Secrets with the new vault.
@@ -128,6 +154,8 @@ fn setup_periodic_vault_sync(
 struct ContextData {
     client: Client,
     vault: Mutex<VaultClient>,
+    /// How long until a Secret is checked again.
+    check_interval: Duration,
     /// The WardenSecrets that failed, by their uid.
     failures: SyncMutex<HashMap<String, Failure>>,
 }
@@ -141,10 +169,11 @@ struct Failure {
 }
 
 impl ContextData {
-    pub fn new(client: Client, vault: Mutex<VaultClient>) -> Self {
+    pub fn new(client: Client, vault: Mutex<VaultClient>, check_interval: Duration) -> Self {
         ContextData {
             client,
             vault,
+            check_interval,
             failures: SyncMutex::default(),
         }
     }
@@ -274,14 +303,7 @@ async fn reconcile(
     }
     update_status(&warden_secret_api, &warden_secret, status, None).await?;
     context.forget_failures(&warden_secret);
-    Ok(Action::requeue(Duration::from_secs(
-        env::var(ENV_NOOP_REQUEUE_DELAY)
-            .map(|x| {
-                x.parse::<u64>()
-                    .expect("NOOP_REQUEUE_DELAY should be u64 parseable")
-            })
-            .unwrap_or(DEFAULT_NOOP_REQUEUE_DELAY),
-    )))
+    Ok(Action::requeue(context.check_interval))
 }
 
 /// Creates the Secret, or changes what differs from the item. Starts again if someone else changes
@@ -521,10 +543,37 @@ pub enum Error {
 
 #[cfg(test)]
 mod tests {
+    use std::panic::AssertUnwindSafe;
+
     use axum::http::StatusCode;
     use axum::routing::get;
 
     use super::*;
+
+    #[test]
+    fn reads_the_intervals() {
+        let config = |value: &str| {
+            Config::builder()
+                .set_override("sync_interval", value)
+                .unwrap()
+                .build()
+                .unwrap()
+        };
+        for (value, seconds) in [("30", 30), ("900", 900), ("29", 30), ("0", 30)] {
+            assert_eq!(sync_interval(&config(value)).as_secs(), seconds);
+        }
+        assert_eq!(sync_interval(&Config::default()), DEFAULT_INTERVAL);
+        assert_eq!(interval(&config("0"), "sync_interval").as_secs(), 0);
+        for value in ["", "5m", "-1"] {
+            let config = config(value);
+            let error =
+                std::panic::catch_unwind(AssertUnwindSafe(|| sync_interval(&config))).unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<String>().unwrap(),
+                "sync_interval must be a whole number of seconds."
+            );
+        }
+    }
 
     /// A Kubernetes API with one Secret, which is replaced by another one just before the first
     /// write.
