@@ -98,6 +98,11 @@ Together, the fields and attachments of an item can be at most 1 MiB, because mo
 The operator syncs the vault every 5 minutes and then compares each Secret with its item.
 It writes only what differs, so a change in the vault reaches the Secret, and a value that was edited by hand is restored.
 A Secret that was deleted is created again. Labels and annotations are only set when the Secret is created.
+A field or attachment that is removed from the vault is also removed from the Secret, but only if the operator wrote it.
+A key that you added yourself with the same value as in the vault counts as yours, until the operator has to change it.
+It keeps the names of those keys in the annotation `wardensecrets.tomjo.net/keys` on the Secret.
+Keys that you added yourself stay, and so do keys written by v0.3.1 or earlier that are no longer in the vault. The log names them when the Secret is updated.
+An item without any fields and attachments gives an error, and the Secret stays as it is.
 Kubernetes does not allow changing the type of an existing Secret: delete the Secret after changing the type, and the operator creates it again.
 
 The operator does not restart pods. A pod sees new values in a mounted volume after a while,

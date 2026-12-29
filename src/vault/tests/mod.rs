@@ -205,7 +205,11 @@ async fn sees_changes_and_reports_an_unreachable_vaultwarden() {
         Err(VaultError::ItemNotFound("/added".to_owned()))
     );
     vault.vault.as_mut().unwrap().synced_at -= MIN_SYNC_AGE;
-    assert_eq!(vault.fetch_item("/added").await, Ok(Item::default()));
+    // It is there now, but has no content.
+    assert_eq!(
+        vault.fetch_item("/added").await,
+        Err(VaultError::EmptyItem("/added".to_owned()))
+    );
     let fits = vault.fetch_item("/fits").await.unwrap();
     assert_eq!(fits.attachments["a.bin"].0.len(), 1024 * 1024);
     for item in ["/too large", "/too large with field"] {

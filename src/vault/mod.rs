@@ -148,6 +148,9 @@ impl VaultClient {
             return Err(VaultError::SessionExpired);
         };
         let entry = vault.find(item, &session.user_keys, self.organization.as_deref())?;
+        if entry.fields.is_empty() && entry.attachments.is_empty() {
+            return Err(VaultError::EmptyItem(item.to_owned()));
+        }
         let keys = vault.entry_keys(entry, &session.user_keys)?;
         let fields = decrypt_fields(&entry.fields, &keys)?;
         check_encrypted_size(&entry.attachments)?;
@@ -512,6 +515,8 @@ pub enum VaultError {
     InvalidItem(String),
     #[error("item \"{0}\" was not found in the vault")]
     ItemNotFound(String),
+    #[error("item \"{0}\" has no fields and no attachments")]
+    EmptyItem(String),
     #[error("there are several items \"{0}\" in the vault")]
     SeveralItems(String),
     #[error("collection \"{0}\" was not found in the vault")]
