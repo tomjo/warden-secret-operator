@@ -38,8 +38,6 @@ const BW_OPERATOR_ENV_PREFIX: &'static str = "BW_OPERATOR";
 const ENV_CONFIG_PATH: &'static str = formatcp!("{}_CONFIG", BW_OPERATOR_ENV_PREFIX);
 const ENV_NOOP_REQUEUE_DELAY: &'static str =
     formatcp!("{}_NOOP_REQUEUE_DELAY", BW_OPERATOR_ENV_PREFIX);
-const ENV_TLS_CERT_PATH: &'static str = formatcp!("{}_TLS_CERT_PATH", BW_OPERATOR_ENV_PREFIX);
-const ENV_TLS_KEY_PATH: &'static str = formatcp!("{}_TLS_KEY_PATH", BW_OPERATOR_ENV_PREFIX);
 const DEFAULT_CONFIG_PATH: &'static str = "config/config";
 const DEFAULT_TLS_CERT_PATH: &'static str = "/certs/tls.crt";
 const DEFAULT_TLS_KEY_PATH: &'static str = "/certs/tls.key";
