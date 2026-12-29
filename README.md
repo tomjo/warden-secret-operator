@@ -54,6 +54,13 @@ where the key is in uppercase and words are separated by underscores.
 * **tls_cert_path** - path to the certificate used when TLS is enabled | **Default:** `/certs/tls.crt`
 * **tls_key_path** - path to the certificate key used when TLS is enabled | **Default:** `/certs/tls.key`
 
+#### When something fails
+
+If the vault server cannot be reached or refuses the login, the operator tries again after 5 seconds.
+That time doubles after each failure, up to 5 minutes. This also applies when the server is not up yet at startup.
+A WardenSecret with a problem of its own, such as an item that does not exist, is retried in the same way.
+Existing Secrets stay as they are, and the status of a WardenSecret that could not be processed shows the reason.
+
 #### Logging
 
 `RUST_LOG` sets the log level, for example `debug`, or `warden_secret_operator=trace` for the operator alone.
