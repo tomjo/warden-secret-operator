@@ -48,6 +48,8 @@ where the key is in uppercase and words are separated by underscores.
 * **organization** - bitwarden organization uuid
 * **user** - bitwarden user
 * **pass** - bitwarden password
+* **sync_interval** - seconds between two syncs of the vault, at least `30` | **Default:** `300`
+* **noop_requeue_delay** - seconds until a Secret is checked again when no sync comes earlier. Such a check uses the vault as of the last sync | **Default:** `300`
 * **webserver_ip** - IP for the webserver to listen on (currently only serves the conversion webhook) | **Default:** `0.0.0.0`
 * **webserver_port** - Port for the webserver | **Default:** `8080`
 * **webserver_tls** - enables TLS for the webserver | **Default:** `false`
@@ -95,7 +97,7 @@ All associated fields and attachment of the vault secret will be mapped to the k
 A field without a value becomes an empty value. Linked fields are not supported and give an error.
 Together, the fields and attachments of an item can be at most 1 MiB, because more does not fit in a Secret.
 
-The operator syncs the vault every 5 minutes and then compares each Secret with its item.
+The operator syncs the vault every 5 minutes (see `sync_interval`) and then compares each Secret with its item.
 It writes only what differs, so a change in the vault reaches the Secret, and a value that was edited by hand is restored.
 A Secret that was deleted is created again. Labels and annotations are only set when the Secret is created.
 A field or attachment that is removed from the vault is also removed from the Secret, but only if the operator wrote it.
