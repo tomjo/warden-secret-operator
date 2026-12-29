@@ -99,7 +99,7 @@ Together, the fields and attachments of an item can be at most 1 MiB, because mo
 
 The operator syncs the vault every 5 minutes (see `sync_interval`) and then compares each Secret with its item.
 It writes only what differs, so a change in the vault reaches the Secret, and a value that was edited by hand is restored.
-A Secret that was deleted is created again. Labels and annotations are only set when the Secret is created.
+A Secret that was edited or deleted is restored within seconds, with the vault as of the last sync. Labels and annotations are only set when the Secret is created.
 A field or attachment that is removed from the vault is also removed from the Secret, but only if the operator wrote it.
 A key that you added yourself with the same value as in the vault counts as yours, until the operator has to change it.
 It keeps the names of those keys in the annotation `wardensecrets.tomjo.net/keys` on the Secret.
@@ -114,7 +114,7 @@ Vaultwarden itself decides from which address attachments are downloaded: its `D
 The operator must be able to reach that address, also when `url` is an address inside the cluster.
 
 ```yaml
-apiVersion: warden-secret-operator.k8s.io/v1alpha1
+apiVersion: tomjo.net/v2
 kind: WardenSecret
 metadata:
   name: example

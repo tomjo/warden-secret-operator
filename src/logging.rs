@@ -140,11 +140,18 @@ pub fn describe_controller_error(err: &controller::Error<crate::Error, watcher::
         controller::Error::ReconcilerFailed(err, object) => {
             format!("Could not reconcile {}: {}", object, err)
         }
-        controller::Error::QueueError(
-            watcher::Error::InitialListFailed(err)
-            | watcher::Error::WatchStartFailed(err)
-            | watcher::Error::WatchFailed(err),
-        ) => format!("Could not watch resources: {}", describe_kube_error(err)),
+        controller::Error::QueueError(err) => {
+            format!("Could not watch resources: {}", describe_watch_error(err))
+        }
+        err => err.to_string(),
+    }
+}
+
+pub fn describe_watch_error(err: &watcher::Error) -> String {
+    match err {
+        watcher::Error::InitialListFailed(err)
+        | watcher::Error::WatchStartFailed(err)
+        | watcher::Error::WatchFailed(err) => describe_kube_error(err),
         err => err.to_string(),
     }
 }
