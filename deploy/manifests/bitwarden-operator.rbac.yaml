@@ -1,0 +1,37 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: warden-secret-operator
+  labels:
+    app.kubernetes.io/name: warden-secret-operator
+rules:
+  - apiGroups: ["tomjo.net"]
+    resources: ["wardensecrets"]
+    verbs: ["get", "list", "watch", "patch"]
+  - apiGroups: ["tomjo.net"]
+    resources: ["wardensecrets/status"]
+    verbs: ["patch"]
+  # Only needed if the cluster uses the OwnerReferencesPermissionEnforcement admission plugin.
+  - apiGroups: ["tomjo.net"]
+    resources: ["wardensecrets/finalizers"]
+    verbs: ["update"]
+  # "list" and "watch" are for restoring a deleted or edited Secret immediately.
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get", "list", "watch", "create", "patch", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: warden-secret-operator
+  labels:
+    app.kubernetes.io/name: warden-secret-operator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: warden-secret-operator
+subjects:
+  - kind: ServiceAccount
+    name: warden-secret-operator
+    # Change this to the namespace of the operator.
+    namespace: warden-secret-operator
