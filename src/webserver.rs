@@ -93,9 +93,11 @@ mod tests {
     use std::path::Path;
 
     fn settings(values: &[(&str, &str)]) -> Settings {
-        let builder = values.iter().fold(Config::builder(), |builder, (key, value)| {
-            builder.set_override(*key, *value).unwrap()
-        });
+        let builder = values
+            .iter()
+            .fold(Config::builder(), |builder, (key, value)| {
+                builder.set_override(*key, *value).unwrap()
+            });
         Settings::from_config(&builder.build().unwrap())
     }
 

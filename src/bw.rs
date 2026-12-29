@@ -162,7 +162,7 @@ impl WardenClientWrapper {
             "BW_PASS".to_string(),
             String::from_utf8(self.password.unsecure().to_vec())?,
         );
-        let login_result: Result<String, WardenCommandError> = self.bw_command_with_env(
+        let token = self.bw_command_with_env(
             vec![
                 "login".to_owned(),
                 "$BW_USER".to_owned(),
@@ -170,17 +170,8 @@ impl WardenClientWrapper {
                 "--raw".to_owned(),
             ],
             env,
-        );
-        if login_result.is_ok() {
-            return Ok(SecStr::from(login_result.unwrap()));
-        }
-        let err: WardenCommandError = login_result.unwrap_err();
-        return Err(match err.to_string().as_str() {
-            "Email address is invalid." | "Username or password is incorrect. Try again" => {
-                WardenCommandError::InvalidCredentials(err.to_string())
-            }
-            _ => WardenCommandError::Other(err.to_string()),
-        });
+        )?;
+        Ok(SecStr::from(token))
     }
 
     fn bw_command(&self, args: Vec<String>) -> Result<String, WardenCommandError> {
@@ -227,22 +218,20 @@ impl WardenClientWrapper {
         #[cfg(target_os = "windows")]
         let shell_command_param: &str = "/C";
 
-        trace!("Executing {}", command);
-
         let output: Output = Command::new(shell)
             .args(&[shell_command_param, command.as_str()])
             .envs(env)
             .output()?;
         let status = output.status;
-        trace!("Status: {status}");
         let mut out: String = String::from_utf8(output.stdout)?;
-        let mut err = String::from_utf8(output.stderr)?;
         trim_newline(&mut out);
-        trim_newline(&mut err);
         if output.status.success() {
             return Ok(out);
         }
-        return Err(WardenCommandError::WardenCommandError(err));
+        // Not the output of bw: it is unknown what that contains, and this ends up in the status.
+        return Err(WardenCommandError::WardenCommandError(format!(
+            "command failed with {status}"
+        )));
     }
 }
 
@@ -299,7 +288,8 @@ impl From<io::Error> for WardenCommandError {
 }
 
 impl From<serde_json::Error> for WardenCommandError {
-    fn from(err: serde_json::Error) -> Self {
-        WardenCommandError::IO(err.to_string())
+    fn from(_: serde_json::Error) -> Self {
+        // The error itself can quote a value of the item.
+        WardenCommandError::IO("unexpected output of the Bitwarden CLI".to_string())
     }
 }

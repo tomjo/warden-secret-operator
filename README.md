@@ -52,6 +52,13 @@ where the key is in uppercase and words are separated by underscores.
 * **tls_cert_path** - path to the certificate used when TLS is enabled | **Default:** `/certs/tls.crt`
 * **tls_key_path** - path to the certificate key used when TLS is enabled | **Default:** `/certs/tls.key`
 
+#### Logging
+
+`RUST_LOG` sets the log level, for example `debug`, or `warden_secret_operator=trace` for the operator alone.
+The default is `info`. Libraries never log below `info`, because they can then log contents of requests and responses.
+
+Secret values, passwords and tokens are not logged and are not put in the status.
+
 ### Usage
 
 Create a WardenSecret resource that references your secret but does not contain it, 
