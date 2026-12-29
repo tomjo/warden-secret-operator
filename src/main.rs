@@ -2,7 +2,7 @@
 extern crate log;
 
 use std::borrow::ToOwned;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::sync::{Arc, Mutex as SyncMutex, PoisonError};
 
@@ -13,6 +13,7 @@ use futures::stream::StreamExt;
 use k8s_openapi::api::core::v1::Secret;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, OwnerReference};
 use k8s_openapi::jiff::Timestamp;
+use k8s_openapi::ByteString;
 use kube::api::{DeleteParams, Patch, PatchParams, PostParams};
 use kube::runtime::watcher::Config as WatcherConfig;
 use kube::Resource;
@@ -26,7 +27,7 @@ use crate::crd::{
     get_api_version, get_kind, ApplyCondition, ConditionStatus, ConditionType, WardenSecret,
     WardenSecretStatus,
 };
-use crate::vault::{Item, VaultClient};
+use crate::vault::VaultClient;
 
 mod backoff;
 mod conversion;
@@ -260,7 +261,8 @@ async fn reconcile(
         }
     };
 
-    if let Err(err) = write_secret(client, &warden_secret, &namespace, &name, item).await {
+    let data = secret::data_of(item);
+    if let Err(err) = write_secret(client, &warden_secret, &namespace, &name, &data).await {
         let problem = Some(("Could not write secret", err.to_string()));
         if let Err(err) = update_status(&warden_secret_api, &warden_secret, status, problem).await {
             error!(
@@ -282,30 +284,56 @@ async fn reconcile(
     )))
 }
 
-/// Creates the Secret, or changes what differs from the item.
+/// Creates the Secret, or changes what differs from the item. Starts again if someone else changes
+/// the Secret at the same time.
 async fn write_secret(
     client: Client,
     warden_secret: &Arc<WardenSecret>,
     namespace: &str,
     name: &str,
-    item: Item,
+    data: &BTreeMap<String, ByteString>,
+) -> Result<(), Error> {
+    for _ in 0..2 {
+        match try_write_secret(client.clone(), warden_secret, namespace, name, data).await {
+            // It was changed or created (409), or deleted (404).
+            Err(Error::WriteSecretError(kube::Error::Api(status)))
+                if [404, 409].contains(&status.code) =>
+            {
+                debug!("Secret {}/{} was changed meanwhile", namespace, name);
+            }
+            result => return result,
+        }
+    }
+    try_write_secret(client, warden_secret, namespace, name, data).await
+}
+
+async fn try_write_secret(
+    client: Client,
+    warden_secret: &Arc<WardenSecret>,
+    namespace: &str,
+    name: &str,
+    data: &BTreeMap<String, ByteString>,
 ) -> Result<(), Error> {
     let secret_api: Api<Secret> = Api::namespaced(client, namespace);
     let owner_ref = create_owner_ref_for(warden_secret)?;
     let type_ = &warden_secret.spec.type_;
-    let data = secret::data_of(item);
 
     let Some(existing) = secret_api.get_opt(name).await? else {
+        let mut annotations = warden_secret.annotations().clone();
+        annotations.insert(
+            secret::KEYS_ANNOTATION.to_owned(),
+            secret::key_names(data.keys()),
+        );
         let secret = Secret {
             metadata: ObjectMeta {
                 name: Some(name.to_owned()),
                 namespace: Some(namespace.to_owned()),
                 labels: warden_secret.metadata.labels.clone(),
-                annotations: warden_secret.metadata.annotations.clone(),
+                annotations: Some(annotations),
                 owner_references: Some(vec![owner_ref]),
                 ..ObjectMeta::default()
             },
-            data: Some(data),
+            data: Some(data.clone()),
             type_: Some(type_.to_owned()),
             ..Secret::default()
         };
@@ -316,12 +344,29 @@ async fn write_secret(
         info!("Created Secret {}/{}", namespace, name);
         return Ok(());
     };
-    if let Some(changes) = secret::changes(&existing, type_, &data, &owner_ref) {
+    if let Some(changes) = secret::changes(&existing, type_, data, &owner_ref) {
         secret_api
             .patch(name, &PatchParams::default(), &Patch::Merge(&changes))
             .await
             .map_err(Error::WriteSecretError)?;
+        let (removed, unknown) = secret::extra_keys(&existing, data);
         info!("Updated Secret {}/{}", namespace, name);
+        if !removed.is_empty() {
+            info!(
+                "Removed keys that are no longer in the vault from Secret {}/{}: {}",
+                namespace,
+                name,
+                removed.join(", ")
+            );
+        }
+        if !unknown.is_empty() {
+            info!(
+                "Kept keys in Secret {}/{} that are not in the vault and not known to be from the operator: {}",
+                namespace,
+                name,
+                unknown.join(", ")
+            );
+        }
     }
     Ok(())
 }
@@ -476,7 +521,77 @@ pub enum Error {
 
 #[cfg(test)]
 mod tests {
+    use axum::http::StatusCode;
+    use axum::routing::get;
+
     use super::*;
+
+    /// A Kubernetes API with one Secret, which is replaced by another one just before the first
+    /// write.
+    async fn replaced_secret_api(patches: Arc<SyncMutex<Vec<Value>>>) -> Client {
+        const PATH: &str = "/api/v1/namespaces/default/secrets/test";
+        let secret = |version: &str, keys: Value| {
+            json!({
+                "apiVersion": "v1",
+                "kind": "Secret",
+                "metadata": {
+                    "name": "test",
+                    "resourceVersion": version,
+                    "annotations": { secret::KEYS_ANNOTATION: keys },
+                },
+                "type": "Opaque",
+                "data": { "a": "MQ==", "old": "Mg==" },
+            })
+        };
+        let seen = patches.clone();
+        let read = move || async move {
+            let replaced = !seen.lock().unwrap().is_empty();
+            let secret = match replaced {
+                false => secret("1", json!(r#"["a","old"]"#)),
+                true => secret("2", json!("[]")),
+            };
+            ([("content-type", "application/json")], secret.to_string())
+        };
+        let write = move |body: String| async move {
+            let patch: Value = serde_json::from_str(&body).unwrap();
+            let current = patch["metadata"]["resourceVersion"] == "2";
+            patches.lock().unwrap().push(patch);
+            let (status, answer) = match current {
+                true => (StatusCode::OK, json!({"metadata": {"name": "test"}})),
+                false => (
+                    StatusCode::CONFLICT,
+                    json!({"status": "Failure", "message": "", "reason": "Conflict", "code": 409}),
+                ),
+            };
+            (status, answer.to_string())
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new().route(PATH, get(read).patch(write));
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        Client::try_from(kube::Config::new(url.parse().unwrap())).unwrap()
+    }
+
+    #[tokio::test]
+    async fn keeps_the_keys_of_a_secret_that_was_replaced_meanwhile() {
+        let patches = Arc::new(SyncMutex::new(vec![]));
+        let client = replaced_secret_api(patches.clone()).await;
+        let warden_secret: WardenSecret = serde_json::from_value(json!({
+            "apiVersion": get_api_version(),
+            "kind": get_kind(),
+            "metadata": {"name": "test", "namespace": "default", "uid": "me"},
+            "spec": {"type": "Opaque", "item": "/test"},
+        }))
+        .unwrap();
+        let data = BTreeMap::from([("a".to_owned(), ByteString(b"1".to_vec()))]);
+        write_secret(client, &Arc::new(warden_secret), "default", "test", &data)
+            .await
+            .unwrap();
+        let patches = patches.lock().unwrap();
+        assert_eq!(patches.len(), 2);
+        assert_eq!(patches[0]["data"], json!({ "old": null }));
+        assert_eq!(patches[1].get("data"), None);
+    }
 
     #[test]
     fn status_changes_only_when_something_differs() {
