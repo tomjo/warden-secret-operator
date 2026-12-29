@@ -2,17 +2,17 @@
 extern crate log;
 
 use std::borrow::ToOwned;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::env;
 use std::sync::{Arc, Mutex as SyncMutex, PoisonError};
 
 use config::Config;
 use const_format::formatcp;
+use futures::channel::mpsc;
 use futures::stream::StreamExt;
 use k8s_openapi::api::core::v1::Secret;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, OwnerReference};
 use k8s_openapi::jiff::Timestamp;
-use k8s_openapi::ByteString;
 use kube::api::{DeleteParams, Patch, PatchParams, PostParams};
 use kube::runtime::watcher::Config as WatcherConfig;
 use kube::Resource;
@@ -26,12 +26,13 @@ use crate::crd::{
     get_api_version, get_kind, ApplyCondition, ConditionStatus, ConditionType, WardenSecret,
     WardenSecretStatus,
 };
-use crate::vault::{Item, VaultClient, VaultError};
+use crate::vault::{Item, VaultClient};
 
 mod backoff;
 mod conversion;
 mod crd;
 mod logging;
+mod secret;
 mod vault;
 mod webserver;
 
@@ -73,7 +74,8 @@ async fn main() {
     let api: Api<WardenSecret> = Api::all(kubernetes_client.clone());
     let context: Arc<ContextData> = Arc::new(ContextData::new(kubernetes_client.clone(), vault));
 
-    setup_periodic_vault_sync(context.clone(), Duration::from_secs(300));
+    let (synced, vault_syncs) = mpsc::channel(1);
+    setup_periodic_vault_sync(context.clone(), Duration::from_secs(300), synced);
 
     // The controller comes from the `kube_runtime` crate and manages the reconciliation process.
     // It requires the following information:
@@ -82,6 +84,7 @@ async fn main() {
     // - `reconcile` function with reconciliation logic to be called each time a resource of `WardenSecret` kind is created/updated/deleted,
     // - `on_error` function to call whenever reconciliation fails.
     Controller::new(api.clone(), WatcherConfig::default())
+        .reconcile_all_on(vault_syncs)
         .run(reconcile, on_error, context)
         .for_each(|reconciliation_result| async move {
             match reconciliation_result {
@@ -92,7 +95,12 @@ async fn main() {
         .await;
 }
 
-fn setup_periodic_vault_sync(context: Arc<ContextData>, period: Duration) {
+/// Sends a message after each successful sync, to compare all Secrets with the new vault.
+fn setup_periodic_vault_sync(
+    context: Arc<ContextData>,
+    period: Duration,
+    mut synced: mpsc::Sender<()>,
+) {
     tokio::spawn(async move {
         loop {
             debug!("Syncing vault");
@@ -100,12 +108,16 @@ fn setup_periodic_vault_sync(context: Arc<ContextData>, period: Duration) {
             let result = vault.sync().await;
             let delay = vault.retry_in().unwrap_or(period);
             drop(vault);
-            if let Err(err) = result {
-                error!(
+            match result {
+                Ok(()) => {
+                    // If this fails, an earlier message is still waiting, which is enough.
+                    let _ = synced.try_send(());
+                }
+                Err(err) => error!(
                     "Could not sync vault, next attempt in {} s: {}",
                     delay.as_secs_f32().round(),
                     err
-                );
+                ),
             }
             tokio::time::sleep(delay).await;
         }
@@ -187,13 +199,6 @@ impl ContextData {
     }
 }
 
-enum WardenSecretAction {
-    Create,
-    Update,
-    Delete,
-    NoOp,
-}
-
 async fn reconcile(
     warden_secret: Arc<WardenSecret>,
     context: Arc<ContextData>,
@@ -207,188 +212,118 @@ async fn reconcile(
 
     let name = warden_secret.name_any();
 
-    let action = determine_action(&warden_secret);
-    if !matches!(action, WardenSecretAction::Delete) {
-        if let Some(delay) = context.remaining_delay(&warden_secret) {
-            return Ok(Action::requeue(delay));
-        }
+    if warden_secret.meta().deletion_timestamp.is_some() {
+        delete_secret(client.clone(), &name, &namespace).await?;
+        delete_finalizer(client, &name, &namespace).await?;
+        context.forget_failures(&warden_secret);
+        return Ok(Action::await_change());
+    }
+    if let Some(delay) = context.remaining_delay(&warden_secret) {
+        return Ok(Action::requeue(delay));
     }
 
-    return match action {
-        WardenSecretAction::Create => {
-            debug!("Creating WardenSecret {}/{}", namespace, name);
-            let warden_secret_api: Api<WardenSecret> = Api::namespaced(client.clone(), &namespace);
-            let mut status = WardenSecretStatus {
-                start_time: Some(Timestamp::now().to_string()),
-                conditions: vec![ApplyCondition {
-                    type_: ConditionType::Ready,
-                    status: ConditionStatus::Unknown,
-                    last_transition: Timestamp::now().to_string(),
-                    message: None,
-                    reason: None,
-                }],
-                observed_generation: warden_secret.meta().generation,
-            };
-            patch_status(&warden_secret_api, &name, &status).await?;
-            add_finalizer(&warden_secret_api, &name).await?;
-            status = update_ready_condition(
-                status,
-                ApplyCondition {
-                    type_: ConditionType::Ready,
-                    status: ConditionStatus::True,
-                    last_transition: Timestamp::now().to_string(),
-                    message: None,
-                    reason: None,
-                },
-            );
-            patch_status(&warden_secret_api, &name, &status).await?;
-            update_secret_with_vault_secrets(
-                &warden_secret,
-                &client,
-                &namespace,
-                &name,
-                &warden_secret_api,
-                status,
-                context,
-            )
-            .await
-        }
-        WardenSecretAction::Update => {
-            let warden_secret_api: Api<WardenSecret> = Api::namespaced(client.clone(), &namespace);
-            let status = warden_secret_api
-                .get_status(&name)
-                .await?
-                .status
-                .and_then(|mut x| {
-                    x.observed_generation = warden_secret.meta().generation;
-                    Some(x)
-                })
-                .unwrap_or(WardenSecretStatus {
-                    conditions: vec![ApplyCondition {
-                        type_: ConditionType::Ready,
-                        status: ConditionStatus::Unknown,
-                        last_transition: Timestamp::now().to_string(),
-                        message: None,
-                        reason: None,
-                    }],
-                    observed_generation: warden_secret.meta().generation,
-                    start_time: Some(Timestamp::now().to_string()),
-                });
-            update_secret_with_vault_secrets(
-                &warden_secret,
-                &client,
-                &namespace,
-                &name,
-                &warden_secret_api,
-                status,
-                context,
-            )
-            .await
-        }
-        WardenSecretAction::Delete => {
-            delete_secret(client.clone(), &name, &namespace).await?;
-            delete_finalizer(client, &name, &namespace).await?;
-            context.forget_failures(&warden_secret);
-            Ok(Action::await_change())
-        }
-        WardenSecretAction::NoOp => Ok(Action::requeue(Duration::from_secs(
-            env::var(ENV_NOOP_REQUEUE_DELAY)
-                .map(|x| {
-                    x.parse::<u64>()
-                        .expect("NOOP_REQUEUE_DELAY should be u64 parseable")
-                })
-                .unwrap_or(DEFAULT_NOOP_REQUEUE_DELAY),
-        ))),
-    };
-}
+    let warden_secret_api: Api<WardenSecret> = Api::namespaced(client.clone(), &namespace);
+    let mut status = warden_secret.status.clone();
+    if warden_secret.finalizers().is_empty() {
+        debug!("Creating WardenSecret {}/{}", namespace, name);
+        let new_status = WardenSecretStatus {
+            start_time: Some(Timestamp::now().to_string()),
+            conditions: vec![ApplyCondition {
+                type_: ConditionType::Ready,
+                status: ConditionStatus::Unknown,
+                last_transition: Timestamp::now().to_string(),
+                message: None,
+                reason: None,
+            }],
+            observed_generation: warden_secret.meta().generation,
+        };
+        patch_status(&warden_secret_api, &name, &new_status).await?;
+        add_finalizer(&warden_secret_api, &name).await?;
+        status = Some(new_status);
+    }
 
-async fn update_secret_with_vault_secrets(
-    warden_secret: &Arc<WardenSecret>,
-    client: &Client,
-    namespace: &String,
-    name: &String,
-    warden_secret_api: &Api<WardenSecret>,
-    status: WardenSecretStatus,
-    context: Arc<ContextData>,
-) -> Result<Action, Error> {
     let mut vault = context.vault.lock().await;
     let item = vault.fetch_item(&warden_secret.spec.item).await;
     let vault_retry_in = vault.retry_in();
     drop(vault);
-    match item {
-        Ok(Item {
-            fields: string_secrets,
-            attachments: secrets,
-        }) => {
-            let secret_api: Api<Secret> = Api::namespaced(client.clone(), &namespace);
-
-            let owner_ref = create_owner_ref_for(&warden_secret)?;
-
-            let labels: BTreeMap<String, String> = warden_secret
-                .metadata
-                .labels
-                .clone()
-                .unwrap_or(BTreeMap::new());
-            let annotations: BTreeMap<String, String> = warden_secret
-                .metadata
-                .annotations
-                .clone()
-                .unwrap_or(BTreeMap::new());
-
-            let existing_secret = secret_api.get_opt(&name).await?;
-            if existing_secret.is_some() {
-                let secret = existing_secret.unwrap();
-                let mut owner_references: Vec<OwnerReference> =
-                    secret.metadata.owner_references.unwrap_or(vec![]);
-                add_or_update_owner_ref(&mut owner_references, owner_ref);
-                merge_secret(
-                    secret_api,
-                    owner_references,
-                    &name,
-                    &warden_secret.spec.type_,
-                    string_secrets,
-                    secrets,
-                    labels,
-                    annotations,
-                )
-                .await?;
-                info!("Updated Secret {}/{}", namespace, name);
-            } else {
-                create_secret(
-                    secret_api,
-                    owner_ref,
-                    &name,
-                    &namespace,
-                    &warden_secret.spec.type_,
-                    string_secrets,
-                    secrets,
-                    labels,
-                    annotations,
-                )
-                .await?;
-                info!("Created Secret {}/{}", namespace, name);
-            }
-            update_status(&warden_secret_api, &name, status, None).await?;
-            context.forget_failures(warden_secret);
-            Ok(Action::requeue(Duration::from_secs(10)))
-        }
+    let item = match item {
+        Ok(item) => item,
         Err(err) => {
-            error(&warden_secret_api, &namespace, &name, status, err).await?;
-            Ok(Action::requeue(
-                context.delay_after_failure(warden_secret, vault_retry_in),
-            ))
+            error!(
+                "Could not fetch the vault item for WardenSecret {}/{}: {}",
+                namespace, name, err
+            );
+            let problem = Some(("Could not fetch secret", err.to_string()));
+            update_status(&warden_secret_api, &warden_secret, status, problem).await?;
+            let delay = context.delay_after_failure(&warden_secret, vault_retry_in);
+            return Ok(Action::requeue(delay));
         }
+    };
+
+    if let Err(err) = write_secret(client, &warden_secret, &namespace, &name, item).await {
+        let problem = Some(("Could not write secret", err.to_string()));
+        if let Err(err) = update_status(&warden_secret_api, &warden_secret, status, problem).await {
+            error!(
+                "Could not update the status of WardenSecret {}/{}: {}",
+                namespace, name, err
+            );
+        }
+        return Err(err);
     }
+    update_status(&warden_secret_api, &warden_secret, status, None).await?;
+    context.forget_failures(&warden_secret);
+    Ok(Action::requeue(Duration::from_secs(
+        env::var(ENV_NOOP_REQUEUE_DELAY)
+            .map(|x| {
+                x.parse::<u64>()
+                    .expect("NOOP_REQUEUE_DELAY should be u64 parseable")
+            })
+            .unwrap_or(DEFAULT_NOOP_REQUEUE_DELAY),
+    )))
 }
 
-fn add_or_update_owner_ref(owner_references: &mut Vec<OwnerReference>, owner_ref: OwnerReference) {
-    for existing_owner_ref in &mut *owner_references {
-        if existing_owner_ref.uid == owner_ref.uid {
-            *existing_owner_ref = owner_ref;
-            return;
-        }
+/// Creates the Secret, or changes what differs from the item.
+async fn write_secret(
+    client: Client,
+    warden_secret: &Arc<WardenSecret>,
+    namespace: &str,
+    name: &str,
+    item: Item,
+) -> Result<(), Error> {
+    let secret_api: Api<Secret> = Api::namespaced(client, namespace);
+    let owner_ref = create_owner_ref_for(warden_secret)?;
+    let type_ = &warden_secret.spec.type_;
+    let data = secret::data_of(item);
+
+    let Some(existing) = secret_api.get_opt(name).await? else {
+        let secret = Secret {
+            metadata: ObjectMeta {
+                name: Some(name.to_owned()),
+                namespace: Some(namespace.to_owned()),
+                labels: warden_secret.metadata.labels.clone(),
+                annotations: warden_secret.metadata.annotations.clone(),
+                owner_references: Some(vec![owner_ref]),
+                ..ObjectMeta::default()
+            },
+            data: Some(data),
+            type_: Some(type_.to_owned()),
+            ..Secret::default()
+        };
+        secret_api
+            .create(&PostParams::default(), &secret)
+            .await
+            .map_err(Error::WriteSecretError)?;
+        info!("Created Secret {}/{}", namespace, name);
+        return Ok(());
+    };
+    if let Some(changes) = secret::changes(&existing, type_, &data, &owner_ref) {
+        secret_api
+            .patch(name, &PatchParams::default(), &Patch::Merge(&changes))
+            .await
+            .map_err(Error::WriteSecretError)?;
+        info!("Updated Secret {}/{}", namespace, name);
     }
-    owner_references.push(owner_ref);
+    Ok(())
 }
 
 fn create_owner_ref_for(warden_secret: &Arc<WardenSecret>) -> Result<OwnerReference, Error> {
@@ -411,60 +346,6 @@ fn create_owner_ref_for(warden_secret: &Arc<WardenSecret>) -> Result<OwnerRefere
         block_owner_deletion: Some(true),
         controller: None,
     })
-}
-
-fn update_ready_condition(
-    mut status: WardenSecretStatus,
-    new_condition: ApplyCondition,
-) -> WardenSecretStatus {
-    if new_condition.type_ != ConditionType::Ready {
-        panic!("Can only update Ready condition")
-    }
-    for i in 0..status.conditions.len() {
-        if status.conditions[i].type_ == ConditionType::Ready {
-            status.conditions[i] = new_condition;
-            return status;
-        }
-    }
-    status.conditions.push(new_condition);
-    return status;
-}
-
-async fn error(
-    warden_secret_api: &Api<WardenSecret>,
-    namespace: &String,
-    name: &String,
-    status: WardenSecretStatus,
-    err: VaultError,
-) -> Result<(), Error> {
-    error!(
-        "Could not fetch the vault item for WardenSecret {}/{}: {}",
-        namespace, name, err
-    );
-    update_status(&warden_secret_api, &name, status, Some(err)).await?;
-    Ok(())
-}
-
-fn determine_action(warden_secret: &WardenSecret) -> WardenSecretAction {
-    return if warden_secret.meta().deletion_timestamp.is_some() {
-        WardenSecretAction::Delete
-    } else if warden_secret
-        .meta()
-        .finalizers
-        .as_ref()
-        .map_or(true, |finalizers| finalizers.is_empty())
-    {
-        WardenSecretAction::Create
-    } else if warden_secret.metadata.generation != warden_secret.get_observed_generation()
-        || !warden_secret
-            .status
-            .as_ref()
-            .is_some_and(WardenSecretStatus::is_ready)
-    {
-        WardenSecretAction::Update
-    } else {
-        WardenSecretAction::NoOp
-    };
 }
 
 pub async fn add_finalizer(api: &Api<WardenSecret>, name: &str) -> Result<WardenSecret, Error> {
@@ -494,49 +375,58 @@ pub async fn patch_status(
     Ok(o)
 }
 
-pub async fn update_status(
+/// Sets the `Ready` condition from the problem, a message and a reason, if there is one. Writes the
+/// status only if it changes, because every write causes a reconciliation.
+async fn update_status(
     warden_secret_api: &Api<WardenSecret>,
-    name: &str,
-    mut status: WardenSecretStatus,
-    error: Option<VaultError>,
-) -> Result<WardenSecret, Error> {
-    for (pos, condition) in status.conditions.iter().enumerate() {
-        if condition.type_ == ConditionType::Ready {
-            let mut copy = condition.clone();
-            if error.is_some() {
-                copy.status = ConditionStatus::False;
-                copy.message = Some("Could not fetch secret".to_string());
-                copy.reason = error.map(|e| e.to_string())
-            } else {
-                copy.status = ConditionStatus::True;
-                copy.message = None;
-                copy.reason = None;
-            }
-            if copy.status != condition.status {
-                copy.last_transition = Timestamp::now().to_string();
-            }
-            status.conditions[pos] = copy;
-            return patch_status(warden_secret_api, name, &status).await;
-        }
+    warden_secret: &WardenSecret,
+    current: Option<WardenSecretStatus>,
+    problem: Option<(&str, String)>,
+) -> Result<(), Error> {
+    let status = status_with(current.clone(), warden_secret.meta().generation, problem);
+    if current.as_ref() != Some(&status) {
+        patch_status(warden_secret_api, &warden_secret.name_any(), &status).await?;
     }
-    if error.is_some() {
-        status.conditions.push(ApplyCondition {
-            type_: ConditionType::Ready,
-            status: ConditionStatus::False,
-            last_transition: Timestamp::now().to_string(),
-            message: Some("Could not fetch secret".to_string()),
-            reason: error.map(|e| e.to_string()),
-        });
-        return patch_status(warden_secret_api, name, &status).await;
-    }
-    status.conditions.push(ApplyCondition {
-        type_: ConditionType::Ready,
-        status: ConditionStatus::True,
-        last_transition: Timestamp::now().to_string(),
-        message: None,
-        reason: None,
+    Ok(())
+}
+
+fn status_with(
+    current: Option<WardenSecretStatus>,
+    generation: Option<i64>,
+    problem: Option<(&str, String)>,
+) -> WardenSecretStatus {
+    let mut status = current.unwrap_or_else(|| WardenSecretStatus {
+        conditions: vec![],
+        start_time: Some(Timestamp::now().to_string()),
+        observed_generation: None,
     });
-    return patch_status(warden_secret_api, name, &status).await;
+    status.observed_generation = generation;
+    let ready = match problem {
+        Some(_) => ConditionStatus::False,
+        None => ConditionStatus::True,
+    };
+    let (message, reason) = problem.unzip();
+    let mut condition = ApplyCondition {
+        type_: ConditionType::Ready,
+        status: ready,
+        last_transition: Timestamp::now().to_string(),
+        message: message.map(ToOwned::to_owned),
+        reason,
+    };
+    let existing = status
+        .conditions
+        .iter_mut()
+        .find(|existing| existing.type_ == ConditionType::Ready);
+    match existing {
+        Some(existing) => {
+            if existing.status == condition.status {
+                condition.last_transition = existing.last_transition.clone();
+            }
+            *existing = condition;
+        }
+        None => status.conditions.push(condition),
+    }
+    status
 }
 
 pub async fn delete_finalizer(client: Client, name: &str, namespace: &str) -> Result<(), Error> {
@@ -553,65 +443,6 @@ pub async fn delete_finalizer(client: Client, name: &str, namespace: &str) -> Re
         api.patch(name, &PatchParams::default(), &patch).await?;
     }
     Ok(())
-}
-
-pub async fn merge_secret(
-    secret_api: Api<Secret>,
-    owner_references: Vec<OwnerReference>,
-    name: &str,
-    type_: &str,
-    string_secrets: BTreeMap<String, String>,
-    secrets: BTreeMap<String, ByteString>,
-    _labels: BTreeMap<String, String>,
-    _annotations: BTreeMap<String, String>,
-) -> Result<Secret, Error> {
-    let patch_json: Value = json!({
-        "metadata": {
-            "ownerReferences": owner_references,
-            // "annotations": annotations,
-            // "labels" : labels,
-        },
-        "stringData": string_secrets,
-        "data": secrets,
-        "type": type_.to_owned(),
-    });
-    let patch: Patch<&Value> = Patch::Merge(&patch_json);
-    secret_api
-        .patch(name, &PatchParams::default(), &patch)
-        .await
-        .map_err(Error::WriteSecretError)
-}
-
-pub async fn create_secret(
-    secret_api: Api<Secret>,
-    owner_ref: OwnerReference,
-    name: &str,
-    namespace: &str,
-    type_: &str,
-    string_secrets: BTreeMap<String, String>,
-    secrets: BTreeMap<String, ByteString>,
-    labels: BTreeMap<String, String>,
-    annotations: BTreeMap<String, String>,
-) -> Result<Secret, Error> {
-    let secret: Secret = Secret {
-        metadata: ObjectMeta {
-            name: Some(name.to_owned()),
-            namespace: Some(namespace.to_owned()),
-            labels: Some(labels.clone()),
-            annotations: Some(annotations.clone()),
-            owner_references: Some(vec![owner_ref]),
-            ..ObjectMeta::default()
-        },
-        string_data: Some(string_secrets.clone()),
-        data: Some(secrets.clone()),
-        type_: Some(type_.to_owned()),
-        ..Secret::default()
-    };
-
-    secret_api
-        .create(&PostParams::default(), &secret)
-        .await
-        .map_err(Error::WriteSecretError)
 }
 
 pub async fn delete_secret(client: Client, name: &str, namespace: &str) -> Result<(), Error> {
@@ -641,4 +472,36 @@ pub enum Error {
     WriteSecretError(#[source] kube::Error),
     #[error("Invalid WardenSecret CRD: {0}")]
     UserInputError(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_changes_only_when_something_differs() {
+        let failed = |reason: &str| Some(("Could not fetch secret", reason.to_owned()));
+        let first = status_with(None, Some(1), failed("one"));
+        let mut earlier = first.clone();
+        earlier.conditions[0].last_transition = "earlier".to_owned();
+        assert_eq!(
+            status_with(Some(earlier.clone()), Some(1), failed("one")),
+            earlier
+        );
+
+        let other_reason = status_with(Some(earlier.clone()), Some(2), failed("two"));
+        assert_eq!(other_reason.observed_generation, Some(2));
+        assert_eq!(other_reason.start_time, earlier.start_time);
+        let [condition] = &other_reason.conditions[..] else {
+            panic!("expected one condition");
+        };
+        assert_eq!(condition.last_transition, "earlier");
+        assert_eq!(condition.reason.as_deref(), Some("two"));
+
+        let ready = status_with(Some(earlier), Some(2), None);
+        let condition = &ready.conditions[0];
+        assert_eq!(condition.status, ConditionStatus::True);
+        assert_ne!(condition.last_transition, "earlier");
+        assert_eq!((&condition.message, &condition.reason), (&None, &None));
+    }
 }

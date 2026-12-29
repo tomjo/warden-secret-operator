@@ -95,6 +95,14 @@ All associated fields and attachment of the vault secret will be mapped to the k
 A field without a value becomes an empty value. Linked fields are not supported and give an error.
 Together, the fields and attachments of an item can be at most 1 MiB, because more does not fit in a Secret.
 
+The operator syncs the vault every 5 minutes and then compares each Secret with its item.
+It writes only what differs, so a change in the vault reaches the Secret, and a value that was edited by hand is restored.
+A Secret that was deleted is created again. Labels and annotations are only set when the Secret is created.
+Kubernetes does not allow changing the type of an existing Secret: delete the Secret after changing the type, and the operator creates it again.
+
+The operator does not restart pods. A pod sees new values in a mounted volume after a while,
+but environment variables and `subPath` mounts only change when the pod is restarted.
+
 Vaultwarden itself decides from which address attachments are downloaded: its `DOMAIN` setting, if that is set.
 The operator must be able to reach that address, also when `url` is an address inside the cluster.
 
