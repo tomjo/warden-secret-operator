@@ -2,9 +2,9 @@
 extern crate log;
 
 use std::borrow::ToOwned;
-use std::collections::btree_map::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::env;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as SyncMutex, PoisonError};
 
 use config::Config;
 use const_format::formatcp;
@@ -20,7 +20,7 @@ use kube::ResourceExt;
 use kube::{client::Client, runtime::controller::Action, runtime::Controller, Api};
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
-use tokio::time::Duration;
+use tokio::time::{Duration, Instant};
 
 use crate::crd::{
     get_api_version, get_kind, ApplyCondition, ConditionStatus, ConditionType, WardenSecret,
@@ -28,6 +28,7 @@ use crate::crd::{
 };
 use crate::vault::{Item, VaultClient, VaultError};
 
+mod backoff;
 mod conversion;
 mod crd;
 mod logging;
@@ -44,7 +45,6 @@ const DEFAULT_NOOP_REQUEUE_DELAY: u64 = 300;
 // TODO Watch secret deletion, if owner refs contains a wardensecret, recreate
 // TODO refresh interval in spec (optional) -> default 5min?
 // TODO config option vault sync interval
-// TODO exponential backoff on error
 #[tokio::main]
 async fn main() {
     logging::init();
@@ -94,14 +94,20 @@ async fn main() {
 
 fn setup_periodic_vault_sync(context: Arc<ContextData>, period: Duration) {
     tokio::spawn(async move {
-        let mut interval = tokio::time::interval(period);
-
         loop {
-            interval.tick().await;
             debug!("Syncing vault");
-            if let Err(err) = context.vault.lock().await.sync().await {
-                error!("Could not sync vault: {}", err);
+            let mut vault = context.vault.lock().await;
+            let result = vault.sync().await;
+            let delay = vault.retry_in().unwrap_or(period);
+            drop(vault);
+            if let Err(err) = result {
+                error!(
+                    "Could not sync vault, next attempt in {} s: {}",
+                    delay.as_secs_f32().round(),
+                    err
+                );
             }
+            tokio::time::sleep(delay).await;
         }
     });
 }
@@ -109,11 +115,75 @@ fn setup_periodic_vault_sync(context: Arc<ContextData>, period: Duration) {
 struct ContextData {
     client: Client,
     vault: Mutex<VaultClient>,
+    /// The WardenSecrets that failed, by their uid.
+    failures: SyncMutex<HashMap<String, Failure>>,
+}
+
+struct Failure {
+    /// A changed spec does not have to wait.
+    generation: Option<i64>,
+    /// Failures in a row.
+    count: u32,
+    retry_at: Instant,
 }
 
 impl ContextData {
     pub fn new(client: Client, vault: Mutex<VaultClient>) -> Self {
-        ContextData { client, vault }
+        ContextData {
+            client,
+            vault,
+            failures: SyncMutex::default(),
+        }
+    }
+
+    /// Remembers a failure and returns how long to wait before the next attempt: `delay`, or else
+    /// longer after each failure.
+    fn delay_after_failure(
+        &self,
+        warden_secret: &WardenSecret,
+        delay: Option<Duration>,
+    ) -> Duration {
+        let mut failures = self.failures.lock().unwrap_or_else(PoisonError::into_inner);
+        let uid = warden_secret.uid().unwrap_or_default();
+        let generation = warden_secret.meta().generation;
+        let earlier = failures
+            .get(&uid)
+            .filter(|failure| failure.generation == generation)
+            .map_or(0, |failure| failure.count);
+        // Waiting for the vault server says nothing about the WardenSecret itself.
+        let count = match delay {
+            Some(_) => earlier,
+            None => earlier.saturating_add(1),
+        };
+        let delay = delay.unwrap_or_else(|| backoff::delay(count));
+        failures.insert(
+            uid,
+            Failure {
+                generation,
+                count,
+                retry_at: Instant::now() + delay,
+            },
+        );
+        delay
+    }
+
+    /// How long a WardenSecret that failed still has to wait. Its own status update also causes a
+    /// reconciliation, which comes too early.
+    fn remaining_delay(&self, warden_secret: &WardenSecret) -> Option<Duration> {
+        self.failures
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&warden_secret.uid().unwrap_or_default())
+            .filter(|failure| failure.generation == warden_secret.meta().generation)
+            .map(|failure| failure.retry_at.saturating_duration_since(Instant::now()))
+            .filter(|delay| !delay.is_zero())
+    }
+
+    fn forget_failures(&self, warden_secret: &WardenSecret) {
+        self.failures
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&warden_secret.uid().unwrap_or_default());
     }
 }
 
@@ -137,7 +207,14 @@ async fn reconcile(
 
     let name = warden_secret.name_any();
 
-    return match determine_action(&warden_secret) {
+    let action = determine_action(&warden_secret);
+    if !matches!(action, WardenSecretAction::Delete) {
+        if let Some(delay) = context.remaining_delay(&warden_secret) {
+            return Ok(Action::requeue(delay));
+        }
+    }
+
+    return match action {
         WardenSecretAction::Create => {
             debug!("Creating WardenSecret {}/{}", namespace, name);
             let warden_secret_api: Api<WardenSecret> = Api::namespaced(client.clone(), &namespace);
@@ -174,8 +251,7 @@ async fn reconcile(
                 status,
                 context,
             )
-            .await?;
-            Ok(Action::requeue(Duration::from_secs(10)))
+            .await
         }
         WardenSecretAction::Update => {
             let warden_secret_api: Api<WardenSecret> = Api::namespaced(client.clone(), &namespace);
@@ -207,12 +283,12 @@ async fn reconcile(
                 status,
                 context,
             )
-            .await?;
-            Ok(Action::requeue(Duration::from_secs(10)))
+            .await
         }
         WardenSecretAction::Delete => {
             delete_secret(client.clone(), &name, &namespace).await?;
             delete_finalizer(client, &name, &namespace).await?;
+            context.forget_failures(&warden_secret);
             Ok(Action::await_change())
         }
         WardenSecretAction::NoOp => Ok(Action::requeue(Duration::from_secs(
@@ -232,15 +308,13 @@ async fn update_secret_with_vault_secrets(
     namespace: &String,
     name: &String,
     warden_secret_api: &Api<WardenSecret>,
-    mut status: WardenSecretStatus,
+    status: WardenSecretStatus,
     context: Arc<ContextData>,
-) -> Result<(), Error> {
-    let item = context
-        .vault
-        .lock()
-        .await
-        .fetch_item(&warden_secret.spec.item)
-        .await;
+) -> Result<Action, Error> {
+    let mut vault = context.vault.lock().await;
+    let item = vault.fetch_item(&warden_secret.spec.item).await;
+    let vault_retry_in = vault.retry_in();
+    drop(vault);
     match item {
         Ok(Item {
             fields: string_secrets,
@@ -295,24 +369,16 @@ async fn update_secret_with_vault_secrets(
                 info!("Created Secret {}/{}", namespace, name);
             }
             update_status(&warden_secret_api, &name, status, None).await?;
+            context.forget_failures(warden_secret);
+            Ok(Action::requeue(Duration::from_secs(10)))
         }
         Err(err) => {
-            status = update_ready_condition(
-                status,
-                ApplyCondition {
-                    type_: ConditionType::Ready,
-                    status: ConditionStatus::False,
-                    last_transition: Timestamp::now().to_string(),
-                    message: Some("Failed to fetch item fields or attachments".to_string()),
-                    reason: Some("ObtainingSecretsFailed".to_string()),
-                },
-            );
-            patch_status(&warden_secret_api, &name, &status).await?;
-
             error(&warden_secret_api, &namespace, &name, status, err).await?;
+            Ok(Action::requeue(
+                context.delay_after_failure(warden_secret, vault_retry_in),
+            ))
         }
     }
-    Ok(())
 }
 
 fn add_or_update_owner_ref(owner_references: &mut Vec<OwnerReference>, owner_ref: OwnerReference) {
@@ -389,7 +455,12 @@ fn determine_action(warden_secret: &WardenSecret) -> WardenSecretAction {
         .map_or(true, |finalizers| finalizers.is_empty())
     {
         WardenSecretAction::Create
-    } else if warden_secret.metadata.generation != warden_secret.get_observed_generation() {
+    } else if warden_secret.metadata.generation != warden_secret.get_observed_generation()
+        || !warden_secret
+            .status
+            .as_ref()
+            .is_some_and(WardenSecretStatus::is_ready)
+    {
         WardenSecretAction::Update
     } else {
         WardenSecretAction::NoOp
@@ -555,12 +626,8 @@ pub async fn delete_secret(client: Client, name: &str, namespace: &str) -> Resul
 }
 
 // The error itself is logged from the results of the controller.
-fn on_error(
-    _warden_secret: Arc<WardenSecret>,
-    _error: &Error,
-    _context: Arc<ContextData>,
-) -> Action {
-    Action::requeue(Duration::from_secs(5))
+fn on_error(warden_secret: Arc<WardenSecret>, _error: &Error, context: Arc<ContextData>) -> Action {
+    Action::requeue(context.delay_after_failure(&warden_secret, None))
 }
 
 #[derive(Debug, thiserror::Error)]

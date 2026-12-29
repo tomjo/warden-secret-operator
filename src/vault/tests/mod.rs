@@ -1,5 +1,7 @@
 mod vaultwarden;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use rbw::api::KdfType;
 use rbw::cipherstring::random_key;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -171,6 +173,7 @@ async fn sees_changes_and_reports_an_unreachable_vaultwarden() {
     vault.session.as_mut().unwrap().user_keys = random_key();
     assert_eq!(vault.sync().await, Err(VaultError::Decrypt));
     vault.session = None;
+    vault.failure.as_mut().unwrap().retry_at = Instant::now();
 
     // One byte more than fits, which the encrypted size does not show.
     let too_large = vec![0; 1024 * 1024 + 1];
@@ -188,7 +191,21 @@ async fn sees_changes_and_reports_an_unreachable_vaultwarden() {
             })
             .await;
     }
+    // An item that was just added causes a sync, but not if the last one was a moment ago.
     vault.sync().await.unwrap();
+    assert_eq!(vault.retry_in(), None);
+    server
+        .create_item(NewItem {
+            name: "added",
+            ..Default::default()
+        })
+        .await;
+    assert_eq!(
+        vault.fetch_item("/added").await,
+        Err(VaultError::ItemNotFound("/added".to_owned()))
+    );
+    vault.vault.as_mut().unwrap().synced_at -= MIN_SYNC_AGE;
+    assert_eq!(vault.fetch_item("/added").await, Ok(Item::default()));
     let fits = vault.fetch_item("/fits").await.unwrap();
     assert_eq!(fits.attachments["a.bin"].0.len(), 1024 * 1024);
     for item in ["/too large", "/too large with field"] {
@@ -202,15 +219,47 @@ async fn sees_changes_and_reports_an_unreachable_vaultwarden() {
 
 /// Answers every request with the same response.
 async fn fake_server(response: &'static str) -> String {
+    counting_server(response).await.0
+}
+
+/// Also counts the requests.
+async fn counting_server(response: &'static str) -> (String, Arc<AtomicUsize>) {
+    let requests = Arc::new(AtomicUsize::new(0));
+    let counter = requests.clone();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
+            counter.fetch_add(1, Ordering::Relaxed);
             let _ = stream.read(&mut [0; 4096]).await;
             let _ = stream.write_all(response.as_bytes()).await;
         }
     });
-    url
+    (url, requests)
+}
+
+#[tokio::test]
+async fn leaves_the_server_alone_after_a_failure() {
+    let (url, requests) = counting_server(
+        "HTTP/1.1 502 Bad Gateway\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+    )
+    .await;
+    let mut vault = client(&url, &[]);
+    assert_eq!(vault.retry_in(), None);
+    let error = vault.sync().await.unwrap_err();
+    for (attempt, seconds) in [(1, 5), (2, 10), (3, 20)] {
+        for item in ["/one", "/two"] {
+            assert_eq!(vault.fetch_item(item).await, Err(error.clone()));
+        }
+        assert_eq!(vault.sync().await, Err(error.clone()));
+        assert_eq!(requests.load(Ordering::Relaxed), attempt);
+        let delay = vault.retry_in().unwrap();
+        assert!(delay.as_secs_f32() > seconds as f32 - 1.0, "{delay:?}");
+        assert!(delay <= Duration::from_secs(seconds), "{delay:?}");
+
+        vault.failure.as_mut().unwrap().retry_at = Instant::now();
+        assert_eq!(vault.fetch_item("/one").await, Err(error.clone()));
+    }
 }
 
 #[tokio::test]

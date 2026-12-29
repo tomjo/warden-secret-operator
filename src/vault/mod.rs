@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use config::Config;
 use k8s_openapi::ByteString;
@@ -16,7 +16,7 @@ use rustix::process::{getrlimit, setrlimit, Resource, Rlimit};
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::logging;
+use crate::{backoff, logging};
 
 #[cfg(test)]
 mod tests;
@@ -24,6 +24,8 @@ mod tests;
 const DEFAULT_URL: &str = "https://vault.bitwarden.com";
 const DEFAULT_EU_URL: &str = "https://vault.bitwarden.eu";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// A problem with an item causes a new sync only if the last one is at least this old.
+const MIN_SYNC_AGE: Duration = Duration::from_secs(10);
 /// An encryption key and a key for the checksum of 32 bytes each, plus 16 bytes of padding.
 const ENCRYPTED_KEYS_LENGTH: usize = 80;
 const KEYS_LENGTH: usize = 64;
@@ -50,6 +52,15 @@ pub struct VaultClient {
     device_id: String,
     session: Option<Session>,
     vault: Option<Vault>,
+    /// Set while logging in or syncing fails.
+    failure: Option<Failure>,
+}
+
+struct Failure {
+    error: VaultError,
+    /// Failures in a row.
+    count: u32,
+    retry_at: Instant,
 }
 
 struct Session {
@@ -62,6 +73,7 @@ struct Session {
 /// The vault as of the last sync. Everything in `data` is still encrypted.
 struct Vault {
     data: SyncData,
+    synced_at: Instant,
     organization_keys: HashMap<String, Keys>,
 }
 
@@ -85,44 +97,49 @@ impl VaultClient {
             device_id: Uuid::new_v4().to_string(),
             session: None,
             vault: None,
+            failure: None,
         }
     }
 
     /// Gets the current vault from the server.
     pub async fn sync(&mut self) -> Result<(), VaultError> {
         self.vault = None;
-        let result = self.load_vault().await;
-        self.retry_after_expired_session(&result);
-        match result {
-            Err(VaultError::SessionExpired) => self.load_vault().await,
-            result => result,
-        }
+        self.load_vault().await
+    }
+
+    /// How long the server is left alone after a failed login or sync. Until then every call that
+    /// needs the server returns the same error.
+    pub fn retry_in(&self) -> Option<Duration> {
+        self.failure
+            .as_ref()
+            .map(|failure| failure.retry_at.saturating_duration_since(Instant::now()))
     }
 
     /// Finds `collection/name`, or `/name` without a collection, and decrypts its fields and
     /// attachments.
     pub async fn fetch_item(&mut self, item: &str) -> Result<Item, VaultError> {
-        // Asking the server does not help here, and must not cost the other items a new sync.
+        // Asking the server does not help here.
         split_item(item)?;
         let result = self.try_fetch_item(item).await;
-        self.retry_after_expired_session(&result);
-        let result = match result {
-            Err(VaultError::SessionExpired) => self.try_fetch_item(item).await,
-            result => result,
+        let (Err(err), Some(vault)) = (&result, &self.vault) else {
+            return result;
         };
-        if result.is_err() {
-            // The next attempt must see corrections in the vault.
+        if *err == VaultError::SessionExpired {
+            self.end_session();
+        } else if !err.is_outage() && vault.synced_at.elapsed() >= MIN_SYNC_AGE {
+            // The item may have been added or corrected since the last sync.
             self.vault = None;
+        } else {
+            return result;
         }
-        result
+        self.try_fetch_item(item).await
     }
 
     /// Makes the next attempt log in again.
-    fn retry_after_expired_session<T>(&mut self, result: &Result<T, VaultError>) {
-        if matches!(result, Err(VaultError::SessionExpired)) {
-            debug!("The vault session has expired, logging in again");
-            self.session = None;
-        }
+    fn end_session(&mut self) {
+        debug!("The vault session has expired, logging in again");
+        self.session = None;
+        self.vault = None;
     }
 
     async fn try_fetch_item(&mut self, item: &str) -> Result<Item, VaultError> {
@@ -153,8 +170,35 @@ impl VaultClient {
         })
     }
 
-    /// Logs in and syncs, as far as that is not already done.
+    /// Makes sure that there is a session and a vault, but leaves the server alone for a while after
+    /// a failure.
     async fn load_vault(&mut self) -> Result<(), VaultError> {
+        if self.session.is_some() && self.vault.is_some() {
+            return Ok(());
+        }
+        if let Some(failure) = &self.failure {
+            if Instant::now() < failure.retry_at {
+                return Err(failure.error.clone());
+            }
+        }
+        let mut result = self.log_in_and_sync().await;
+        if result == Err(VaultError::SessionExpired) {
+            self.end_session();
+            result = self.log_in_and_sync().await;
+        }
+        self.failure = result.as_ref().err().map(|error| {
+            let count = self.failure.as_ref().map_or(0, |failure| failure.count) + 1;
+            Failure {
+                error: error.clone(),
+                count,
+                retry_at: Instant::now() + backoff::delay(count),
+            }
+        });
+        result
+    }
+
+    /// Logs in and syncs, as far as that is not already done.
+    async fn log_in_and_sync(&mut self) -> Result<(), VaultError> {
         if self.session.is_none() {
             self.session = Some(self.login().await?);
             self.vault = None;
@@ -176,6 +220,7 @@ impl VaultClient {
             })?;
             self.vault = Some(Vault {
                 data,
+                synced_at: Instant::now(),
                 organization_keys,
             });
         }
@@ -447,7 +492,7 @@ fn decrypt_fields(fields: &[Field], keys: &Keys) -> Result<BTreeMap<String, Stri
 }
 
 /// These texts end up in the log and the status, so they never contain secret values or tokens.
-#[derive(Debug, Error, Eq, PartialEq)]
+#[derive(Clone, Debug, Error, Eq, PartialEq)]
 pub enum VaultError {
     #[error("the vault server refused the user or password")]
     WrongPassword,
@@ -481,6 +526,16 @@ pub enum VaultError {
     Unnamed(&'static str),
     #[error("internal error while reading the vault")]
     Internal,
+}
+
+impl VaultError {
+    /// Whether the server cannot answer now, so that asking again right away is no use.
+    fn is_outage(&self) -> bool {
+        matches!(
+            self,
+            VaultError::Unreachable(_) | VaultError::HttpStatus(429 | 500..)
+        )
+    }
 }
 
 impl From<rbw::error::Error> for VaultError {
