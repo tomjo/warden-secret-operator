@@ -127,3 +127,14 @@ spec:
 
 `cargo test` runs the fast tests. `cargo test -- --include-ignored` also runs the tests that start a throwaway
 Vaultwarden, which needs Docker.
+
+### Building the image
+
+The Dockerfile builds the operator itself, so only Docker with Buildx is needed:
+
+```shell
+docker buildx build --platform linux/arm64 --load -t warden-secret-operator .
+```
+
+Use `linux/amd64` for a PC or server and `linux/arm64` for example for a Raspberry Pi with a 64-bit system.
+Either can be built on the other. Running an image of another architecture needs QEMU, building it does not.

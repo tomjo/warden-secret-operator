@@ -31,6 +31,10 @@ const_format = "0.2"
 axum = { version = "0.8", default-features = false, features = ["http1", "http2", "json", "tokio"] }
 axum-server = { version = "0.9", features = ["tls-rustls-no-provider"] }
 
+[profile.release]
+# Makes the binary smaller. Backtraces no longer show function names.
+strip = true
+
 [dev-dependencies]
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls-manual-roots"] }
