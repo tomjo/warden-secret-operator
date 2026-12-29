@@ -17,9 +17,7 @@ use kube::api::{DeleteParams, Patch, PatchParams, PostParams};
 use kube::runtime::watcher::Config as WatcherConfig;
 use kube::Resource;
 use kube::ResourceExt;
-use kube::{
-    client::Client, runtime::controller::Action, runtime::Controller, Api, Error as KubeError,
-};
+use kube::{client::Client, runtime::controller::Action, runtime::Controller, Api};
 use serde_json::{json, Value};
 use tokio::sync::{Mutex, MutexGuard};
 use tokio::time::Duration;
@@ -514,7 +512,7 @@ pub async fn merge_secret(
     secrets: BTreeMap<String, ByteString>,
     _labels: BTreeMap<String, String>,
     _annotations: BTreeMap<String, String>,
-) -> Result<Secret, KubeError> {
+) -> Result<Secret, Error> {
     let patch_json: Value = json!({
         "metadata": {
             "ownerReferences": owner_references,
@@ -529,6 +527,7 @@ pub async fn merge_secret(
     secret_api
         .patch(name, &PatchParams::default(), &patch)
         .await
+        .map_err(Error::WriteSecretError)
 }
 
 pub async fn create_secret(
@@ -541,7 +540,7 @@ pub async fn create_secret(
     secrets: BTreeMap<String, ByteString>,
     labels: BTreeMap<String, String>,
     annotations: BTreeMap<String, String>,
-) -> Result<Secret, KubeError> {
+) -> Result<Secret, Error> {
     let secret: Secret = Secret {
         metadata: ObjectMeta {
             name: Some(name.to_owned()),
@@ -557,14 +556,19 @@ pub async fn create_secret(
         ..Secret::default()
     };
 
-    secret_api.create(&PostParams::default(), &secret).await
+    secret_api
+        .create(&PostParams::default(), &secret)
+        .await
+        .map_err(Error::WriteSecretError)
 }
 
 pub async fn delete_secret(client: Client, name: &str, namespace: &str) -> Result<(), Error> {
     let api: Api<Secret> = Api::namespaced(client, namespace);
     let has_secret = api.get_opt(name).await?.is_some();
     if has_secret {
-        api.delete(name, &DeleteParams::default()).await?;
+        api.delete(name, &DeleteParams::default())
+            .await
+            .map_err(Error::WriteSecretError)?;
     }
     Ok(())
 }
@@ -585,6 +589,8 @@ pub enum Error {
         #[from]
         source: kube::Error,
     },
+    #[error("Could not write the Secret: {}", logging::describe_secret_write_error(.0))]
+    WriteSecretError(#[source] kube::Error),
     #[error("Invalid WardenSecret CRD: {0}")]
     UserInputError(String),
 }
