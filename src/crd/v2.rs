@@ -118,27 +118,6 @@ impl Default for ConditionType {
     }
 }
 
-impl WardenSecretStatus {
-    pub fn is_ready(&self) -> bool {
-        for i in 0..self.conditions.len() {
-            if self.conditions[i].type_ == ConditionType::Ready {
-                return self.conditions[i].status == ConditionStatus::True;
-            }
-        }
-        false
-    }
-}
-
-impl WardenSecret {
-    pub fn get_observed_generation(&self) -> Option<i64> {
-        return self
-            .status
-            .as_ref()
-            .map(|x| x.observed_generation)
-            .flatten();
-    }
-}
-
 pub fn get_api_version() -> &'static str {
     return "tomjo.net/v2";
 }
