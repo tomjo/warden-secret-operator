@@ -23,7 +23,6 @@ use kube::{
 use serde_json::{json, Value};
 use tokio::sync::{Mutex, MutexGuard};
 use tokio::time::Duration;
-use warp::Filter;
 
 use crate::bw::{WardenClientWrapper, WardenCommandError};
 use crate::crd::{
@@ -33,14 +32,13 @@ use crate::crd::{
 mod bw;
 mod conversion;
 mod crd;
+mod webserver;
 
 const BW_OPERATOR_ENV_PREFIX: &'static str = "BW_OPERATOR";
 const ENV_CONFIG_PATH: &'static str = formatcp!("{}_CONFIG", BW_OPERATOR_ENV_PREFIX);
 const ENV_NOOP_REQUEUE_DELAY: &'static str =
     formatcp!("{}_NOOP_REQUEUE_DELAY", BW_OPERATOR_ENV_PREFIX);
 const DEFAULT_CONFIG_PATH: &'static str = "config/config";
-const DEFAULT_TLS_CERT_PATH: &'static str = "/certs/tls.crt";
-const DEFAULT_TLS_KEY_PATH: &'static str = "/certs/tls.key";
 const DEFAULT_NOOP_REQUEUE_DELAY: u64 = 300;
 
 // TODO Watch secret deletion, if owner refs contains a wardensecret, recreate
@@ -59,7 +57,7 @@ async fn main() {
         .build()
         .expect("Could not initialize config");
 
-    setup_webserver(&config);
+    webserver::spawn(&config);
 
     let bw_client = WardenClientWrapper::new(&config);
 
@@ -114,45 +112,6 @@ fn setup_periodic_vault_sync(context: Arc<ContextData>, period: Duration) {
             drop(bw_client);
         }
     });
-}
-
-fn setup_webserver(config: &Config) {
-    let routes = warp::path("crdconvert")
-        .and(warp::body::json())
-        .and_then(conversion::crdconvert_handler)
-        .with(warp::trace::named("crdconvert"));
-
-    let port: u16 = config.get_int("webserver_port").unwrap_or(8080) as u16;
-    let ip: [u8; 4] = config
-        .get_string("webserver_ip")
-        .unwrap_or("0.0.0.0".to_string())
-        .split(".")
-        .map(|x| x.parse::<u8>().unwrap())
-        .collect::<Vec<u8>>()
-        .try_into()
-        .unwrap();
-
-    let server_config = warp::serve(warp::post().and(routes));
-
-    if config.get_bool("webserver_tls").unwrap_or(false) {
-        tokio::spawn(
-            server_config
-                .tls()
-                .cert_path(
-                    config
-                        .get_string("tls_cert_path")
-                        .unwrap_or(DEFAULT_TLS_CERT_PATH.to_owned()),
-                )
-                .key_path(
-                    config
-                        .get_string("tls_key_path")
-                        .unwrap_or(DEFAULT_TLS_KEY_PATH.to_owned()),
-                )
-                .run((ip, port)),
-        );
-    } else {
-        tokio::spawn(server_config.run((ip, port)));
-    }
 }
 
 struct ContextData {
