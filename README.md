@@ -59,6 +59,15 @@ The default is `info`. Libraries never log below `info`, because they can then l
 
 Secret values, passwords and tokens are not logged and are not put in the status.
 
+`unexpected response from the Kubernetes API` means that the operator could not read an answer. The answer itself is
+not logged, because it can contain a Secret. If the message keeps coming back:
+
+* `not valid JSON`: something else answers instead of Kubernetes, usually a proxy or load balancer.
+* `JSON with unexpected content`: check that the installed CRD belongs to this version of the operator.
+
+`kubectl get --raw /apis/tomjo.net/v2/wardensecrets` shows such an answer, without secret values.
+Use the API address that the operator uses.
+
 ### Usage
 
 Create a WardenSecret resource that references your secret but does not contain it, 

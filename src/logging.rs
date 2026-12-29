@@ -36,12 +36,13 @@ fn requested_levels(rust_log: &str) -> Option<Targets> {
 }
 
 /// Limits that `RUST_LOG` cannot raise: below `info`, libraries log things such as response bodies
-/// and headers. kube-client also does that in warnings, and rbw in warnings and errors.
+/// and headers. The kube client also does that in warnings, and rbw in warnings and errors.
 fn allowed_levels() -> Targets {
     Targets::new()
         .with_default(LevelFilter::INFO)
         .with_target(env!("CARGO_CRATE_NAME"), LevelFilter::TRACE)
-        .with_target("kube_client", LevelFilter::ERROR)
+        .with_target("kube_client::client", LevelFilter::ERROR)
+        .with_target("kube_client::client::tls", LevelFilter::INFO)
         .with_target("rbw", LevelFilter::OFF)
 }
 
@@ -81,7 +82,16 @@ pub fn describe_kube_error(err: &kube::Error) -> String {
             "Kubernetes API error {} {}: {}",
             status.code, status.reason, status.message
         ),
-        kube::Error::SerdeError(_) => "unexpected response from the Kubernetes API".to_owned(),
+        kube::Error::SerdeError(err) => format!(
+            "unexpected response from the Kubernetes API: {} at line {}, column {}",
+            if err.is_data() {
+                "JSON with unexpected content"
+            } else {
+                "not valid JSON"
+            },
+            err.line(),
+            err.column()
+        ),
         kube::Error::Service(_) | kube::Error::HyperError(_) | kube::Error::ReadEvents(_) => {
             with_causes(err)
         }
@@ -176,6 +186,8 @@ mod tests {
         for rust_log in ["", "trace", "kube_client=trace"] {
             assert!(!logs(rust_log, "kube_client::client", L::WARN));
             assert!(logs(rust_log, "kube_client::client::builder", L::ERROR));
+            assert!(logs(rust_log, "kube_client::client::tls", L::WARN));
+            assert!(logs(rust_log, "kube_client::config", L::WARN));
         }
     }
 
@@ -240,7 +252,15 @@ mod tests {
         );
         let err = serde_json::from_str::<u8>("\"hunter2\"").unwrap_err();
         assert!(err.to_string().contains("hunter2"), "{err}");
-        let err = crate::Error::from(kube::Error::SerdeError(err));
-        assert!(!err.to_string().contains("hunter2"), "{err}");
+        assert_eq!(
+            crate::Error::from(kube::Error::SerdeError(err)).to_string(),
+            "unexpected response from the Kubernetes API: \
+             JSON with unexpected content at line 1, column 9"
+        );
+        let err = serde_json::from_str::<u8>("<html>hunter2").unwrap_err();
+        assert_eq!(
+            describe_kube_error(&kube::Error::SerdeError(err)),
+            "unexpected response from the Kubernetes API: not valid JSON at line 1, column 1"
+        );
     }
 }
