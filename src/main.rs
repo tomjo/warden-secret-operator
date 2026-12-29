@@ -4,6 +4,7 @@ extern crate log;
 use std::borrow::ToOwned;
 use std::collections::BTreeMap;
 use std::env;
+use std::future::Future;
 use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::Arc;
@@ -25,6 +26,7 @@ use kube::Resource;
 use kube::ResourceExt;
 use kube::{client::Client, runtime::controller::Action, runtime::Controller, Api};
 use serde_json::{json, Value};
+use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::Mutex;
 use tokio::time::Duration;
 
@@ -55,6 +57,7 @@ const MIN_SYNC_INTERVAL: Duration = Duration::from_secs(30);
 #[tokio::main]
 async fn main() {
     logging::init();
+    let stop_signal = stop_signal();
 
     let config: Config = Config::builder()
         .add_source(config_file(
@@ -97,7 +100,7 @@ async fn main() {
     // - `reconcile` function with reconciliation logic to be called each time a resource of `WardenSecret` kind is created/updated/deleted,
     // - `on_error` function to call whenever reconciliation fails.
     let changed_secrets = changed_secrets(kubernetes_client, context.clone());
-    Controller::new(api.clone(), WatcherConfig::default())
+    let controller = Controller::new(api.clone(), WatcherConfig::default())
         .reconcile_on(changed_secrets)
         .reconcile_all_on(vault_syncs)
         .run(reconcile, on_error, context)
@@ -108,8 +111,29 @@ async fn main() {
                 Err(ControllerError::ObjectNotFound(object)) => debug!("{} is gone", object),
                 Err(err) => error!("{}", logging::describe_controller_error(&err)),
             }
-        })
-        .await;
+        });
+    tokio::select! {
+        () = controller => {}
+        () = stop_signal => {
+            info!("Stopping");
+            // Work that is not finished is done again at the next start. Returning would first wait
+            // for running downloads.
+            std::process::exit(0);
+        }
+    }
+}
+
+/// Completes when Kubernetes stops the pod, or at Ctrl+C. The operator is the first process in the
+/// container, and Linux ignores these signals for that one if nothing handles them.
+fn stop_signal() -> impl Future<Output = ()> {
+    let [mut terminate, mut interrupt] = [SignalKind::terminate(), SignalKind::interrupt()]
+        .map(|kind| signal(kind).expect("Could not listen for the signal to stop."));
+    async move {
+        tokio::select! {
+            _ = terminate.recv() => {}
+            _ = interrupt.recv() => {}
+        }
+    }
 }
 
 /// The WardenSecrets of which the Secret changes or disappears.
