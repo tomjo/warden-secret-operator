@@ -80,6 +80,9 @@ Labels and annotations will also appear on the created secret.
 
 The item field in the spec references the secret in the vault, 
 it should be in the format `[collection]/secret` where collection is optional.
+Without a collection the slash stays: `/secret`.
+The names of the collection and the secret must match exactly and cannot contain a `/` themselves, also not for nested collections.
+There must be exactly one match, otherwise the status shows an error.
 
 All associated fields and attachment of the vault secret will be mapped to the kubernetes secret.
 A field without a value becomes an empty value. Linked fields are not supported and give an error.
