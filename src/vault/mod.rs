@@ -102,6 +102,8 @@ impl VaultClient {
     /// Finds `collection/name`, or `/name` without a collection, and decrypts its fields and
     /// attachments.
     pub async fn fetch_item(&mut self, item: &str) -> Result<Item, VaultError> {
+        // Asking the server does not help here, and must not cost the other items a new sync.
+        split_item(item)?;
         let result = self.try_fetch_item(item).await;
         self.retry_after_expired_session(&result);
         let result = match result {
@@ -239,12 +241,10 @@ impl Vault {
         user_keys: &Keys,
         organization: Option<&str>,
     ) -> Result<&Entry, VaultError> {
-        let mut parts = item.split('/');
-        let collection = parts.next().unwrap_or_default();
-        let name = parts.next().unwrap_or_default();
+        let (collection, name) = split_item(item)?;
         let collection_id = match collection {
-            "" => None,
-            collection => Some(&self.find_collection(collection, organization)?.id),
+            Some(collection) => Some(&self.find_collection(collection, organization)?.id),
+            None => None,
         };
         let mut entries = self
             .data
@@ -298,6 +298,16 @@ impl Vault {
             Some(protected_keys) => decrypt_keys(protected_keys, owner_keys),
             None => Ok(owner_keys.clone()),
         }
+    }
+}
+
+/// The collection, if there is one, and the name of the item.
+fn split_item(item: &str) -> Result<(Option<&str>, &str), VaultError> {
+    match item.split_once('/') {
+        Some((collection, name)) if !name.is_empty() && !name.contains('/') => {
+            Ok((Some(collection).filter(|name| !name.is_empty()), name))
+        }
+        _ => Err(VaultError::InvalidItem(item.to_owned())),
     }
 }
 
@@ -453,6 +463,8 @@ pub enum VaultError {
     UnexpectedResponse(String),
     #[error("could not decrypt data from the vault")]
     Decrypt,
+    #[error("item \"{0}\" must be written as \"collection/name\", or \"/name\" without a collection; the names themselves cannot contain a \"/\"")]
+    InvalidItem(String),
     #[error("item \"{0}\" was not found in the vault")]
     ItemNotFound(String),
     #[error("there are several items \"{0}\" in the vault")]

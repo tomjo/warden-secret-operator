@@ -276,6 +276,18 @@ fn knows_the_addresses_of_the_bitwarden_cloud() {
     }
 }
 
+#[tokio::test]
+async fn an_invalid_item_is_an_error_without_asking_the_server() {
+    assert_eq!(split_item("apps/name"), Ok((Some("apps"), "name")));
+    assert_eq!(split_item("/a name"), Ok((None, "a name")));
+
+    let mut vault = client("http://127.0.0.1:1", &[]);
+    for item in ["", "/", "name", "apps/", "a/b/c", "/b/c", "a//c", "a/b/"] {
+        let error = vault.fetch_item(item).await.unwrap_err();
+        assert_eq!(error, VaultError::InvalidItem(item.to_owned()));
+    }
+}
+
 #[test]
 fn a_key_of_the_wrong_length_is_an_error() {
     let keys = random_key();
