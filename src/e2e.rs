@@ -79,6 +79,19 @@ fn ready(name: &str) -> (String, String) {
     (text(&condition["status"]), text(&condition["reason"]))
 }
 
+/// The reasons and texts of the events of a WardenSecret.
+fn events(name: &str) -> Vec<(String, String)> {
+    let selector =
+        format!("--field-selector=involvedObject.kind=WardenSecret,involvedObject.name={name}");
+    let events = kubectl(&["get", "events", &selector, "--output=json"]);
+    let events: Value = serde_json::from_str(&events).unwrap();
+    let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+    let events = events["items"].as_array().unwrap().iter();
+    events
+        .map(|event| (text(&event["reason"]), text(&event["message"])))
+        .collect()
+}
+
 async fn wait_until(what: &str, condition: impl Fn() -> bool) {
     let start = Instant::now();
     while !condition() {
@@ -264,7 +277,46 @@ async fn end_to_end() {
     .await;
     let with_mine = json!({"password": "s3cret-2", "extra": "s3cret-2", "mine": "by hand"});
     wait_until("the key added by hand stays", || secret("new") == with_mine).await;
+    let expected_events = [
+        (
+            "SecretCreated",
+            "Created Secret, keys: ca.pem, old, password",
+        ),
+        ("SecretUpdated", "Updated Secret, changed keys: password"),
+        (
+            "SecretUpdated",
+            "Updated Secret, changed keys: extra, password, removed keys: ca.pem, old",
+        ),
+    ]
+    .map(|(reason, note)| (reason.to_owned(), note.to_owned()));
+    wait_until("each change has its own event", || {
+        let events = events("new");
+        events.len() == 3 && expected_events.iter().all(|event| events.contains(event))
+    })
+    .await;
 
+    // The permission for events is the last one in the file.
+    let without_events = r#"[{"op": "remove", "path": "/rules/4"}]"#;
+    let role = "clusterrole/warden-secret-operator";
+    kubectl(&["patch", role, "--type=json", "--patch", without_events]);
+    let user = format!("--as=system:serviceaccount:{NAMESPACE}:warden-secret-operator");
+    wait_until("events are not allowed", || {
+        let verb = ["auth", "can-i", "create", "events.events.k8s.io", &user];
+        try_kubectl(&verb, "").is_err()
+    })
+    .await;
+    kubectl(&["delete", "secret", "converted"]);
+    wait_until("the Secret is restored without an event", || {
+        secret("converted") == changed && ready("converted").0 == "True"
+    })
+    .await;
+
+    let last_updated = || {
+        let object = get("wardensecrets.v2.tomjo.net", "new").unwrap_or_default();
+        object["status"]["lastUpdated"].clone()
+    };
+    let updated_at = last_updated();
+    assert!(updated_at.is_string(), "{updated_at}");
     vault.stop();
     wait_until("the outage is reported", || {
         ready("new").1.contains("could not reach")
@@ -273,11 +325,16 @@ async fn end_to_end() {
     assert_eq!(secret("new"), with_mine);
     vault.start_again();
     wait_until("the operator recovers", || ready("new").0 == "True").await;
+    assert_eq!(last_updated(), updated_at);
     assert_eq!(secret("new"), with_mine);
 
     let namespace = format!("--namespace={NAMESPACE}");
     let log = kubectl(&["logs", &namespace, OPERATOR, "--tail=-1"]);
     assert!(log.contains("Updated Secret default/new"), "{log}");
+    assert!(
+        log.contains("Could not create an event for WardenSecret default/converted"),
+        "{log}"
+    );
     for value in ["s3cret", "by hand", "edited", PASSWORD, "eyJ"] {
         assert!(!log.contains(value), "{value} is in the log");
     }

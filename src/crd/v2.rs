@@ -30,6 +30,13 @@ pub struct WardenSecretStatus {
     pub start_time: Option<String>,
     #[serde(rename = "observedGeneration")]
     pub observed_generation: Option<i64>,
+    /// When the operator last created or changed the Secret
+    #[serde(
+        rename = "lastUpdated",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub last_updated: Option<String>,
 }
 
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq, JsonSchema)]

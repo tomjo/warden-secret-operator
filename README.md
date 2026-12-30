@@ -109,6 +109,9 @@ A field or attachment that is removed from the vault is also removed from the Se
 A key that you added yourself with the same value as in the vault counts as yours, until the operator has to change it.
 It keeps the names of those keys in the annotation `wardensecrets.tomjo.net/keys` on the Secret.
 Keys that you added yourself stay, and so do keys written by v0.3.1 or earlier that are no longer in the vault. The log names them when the Secret is updated.
+Each time the operator creates or changes a Secret, it creates an event on the WardenSecret with the names of the changed keys, never their values.
+`kubectl describe wardensecret <name>` shows it, by default for an hour. Changes that you make to a Secret yourself have no event, only their restoration.
+`status.lastUpdated` of the WardenSecret is the time of the last such change. A check that changes nothing leaves it as it is.
 An item without any fields and attachments gives an error, and the Secret stays as it is.
 Kubernetes does not allow changing the type of an existing Secret: delete the Secret after changing the type, and the operator creates it again.
 

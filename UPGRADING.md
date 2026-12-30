@@ -1,9 +1,17 @@
 # Upgrading
 
+## From v0.4.0
+
+* Apply the new CRD from `deploy/crd`. It adds the optional field `status.lastUpdated`. With the old CRD the operator
+  works, but the field is missing.
+* Allow the operator to `create` `events` in the API group `events.k8s.io`, as in
+  `deploy/manifests/bitwarden-operator.rbac.yaml`. Without it the operator works, but logs a warning for each change of
+  a Secret.
+
 ## From v0.3.1
 
-The CRD does not change, and existing WardenSecrets, Secrets and settings keep working. The image no longer contains
-the Bitwarden CLI, `jq` or a shell, and `bw_path` is ignored.
+The steps for v0.4.0 above also apply. Existing WardenSecrets, Secrets and settings keep working. The image no longer
+contains the Bitwarden CLI, `jq` or a shell, and `bw_path` is ignored.
 
 v0.3.1 has a security problem: it uses the `item` of a WardenSecret in a shell command, so anyone who can create a
 WardenSecret can run commands in the operator. Upgrading solves this.
