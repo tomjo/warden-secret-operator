@@ -31,6 +31,11 @@ spec:
             - containerPort: 8080
               name: web
               protocol: TCP
+          # Without this, Kubernetes calls the conversion webhook before it listens.
+          readinessProbe:
+            tcpSocket:
+              port: web
+            periodSeconds: 5
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:

@@ -43,9 +43,12 @@ fn kubectl(args: &[&str]) -> String {
     try_kubectl(args, "").unwrap_or_else(|err| panic!("kubectl {args:?}: {err}"))
 }
 
-fn apply(object: &Value) {
+fn try_apply(object: &Value) -> Result<String, String> {
     try_kubectl(&["apply", "--filename=-"], &object.to_string())
-        .unwrap_or_else(|err| panic!("{object}: {err}"));
+}
+
+fn apply(object: &Value) {
+    try_apply(object).unwrap_or_else(|err| panic!("{object}: {err}"));
 }
 
 fn get(resource: &str, name: &str) -> Option<Value> {
@@ -211,7 +214,12 @@ async fn end_to_end() {
 
     // Also through the old version, for which Kubernetes calls the conversion webhook.
     apply(&warden_secret("v2", "new", "apps/database"));
-    apply(&warden_secret("v1", "converted", "/database"));
+    // A Service sends traffic to a new pod only a moment after the pod is ready.
+    let converted = warden_secret("v1", "converted", "/database");
+    wait_until("the webhook can be reached", || {
+        try_apply(&converted).is_ok()
+    })
+    .await;
     apply(&warden_secret("v2", "missing", "apps/nothing"));
     let expected = json!({"password": "s3cret-1", "old": "s3cret-1", "ca.pem": "s3cret-file"});
     for name in ["new", "converted"] {
