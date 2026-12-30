@@ -18,6 +18,8 @@ operator cannot answer; it is a new device after every start.
 
 The Bitwarden CLI is not needed: the operator uses [rbw](https://github.com/rylos/rbw) as a library.
 
+See [UPGRADING.md](UPGRADING.md) when you already use an older version.
+
 ### Configuration
 
 Configuration can be applied using a `configuration file`  or via `environment variables`.
