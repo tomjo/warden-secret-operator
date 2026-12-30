@@ -37,6 +37,8 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: tests
+          # Only the same release could use its cache again
+          save-if: ${{ github.event_name != 'release' }}
       - name: Check formatting
         run: cargo fmt --check
       - name: Tests
@@ -82,7 +84,8 @@ jobs:
           outputs: type=docker,oci-mediatypes=true,dest=${{ runner.temp }}/image-${{ matrix.arch }}.tar
           provenance: false
           cache-from: type=gha,scope=image-${{ matrix.arch }}
-          cache-to: type=gha,scope=image-${{ matrix.arch }},mode=max,ignore-error=true
+          # Only the same release could use its cache again
+          cache-to: ${{ github.event_name != 'release' && format('type=gha,scope=image-{0},mode=max,ignore-error=true', matrix.arch) || '' }}
       - name: Load image
         env:
           ARCHIVE: ${{ runner.temp }}/image-${{ matrix.arch }}.tar
