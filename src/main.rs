@@ -2,12 +2,12 @@
 extern crate log;
 
 use std::borrow::ToOwned;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::future::Future;
 use std::io::ErrorKind;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, MutexGuard, PoisonError};
 
 use config::Config;
 use const_format::formatcp;
@@ -34,6 +34,7 @@ use crate::crd::{
     get_api_version, get_kind, ApplyCondition, ConditionStatus, ConditionType, WardenSecret,
     WardenSecretStatus,
 };
+use crate::events::Change;
 use crate::pauses::Pauses;
 use crate::vault::VaultClient;
 
@@ -42,6 +43,7 @@ mod conversion;
 mod crd;
 #[cfg(test)]
 mod e2e;
+mod events;
 mod logging;
 mod pauses;
 mod secret;
@@ -282,6 +284,7 @@ struct ContextData {
     /// How long until a Secret is checked again.
     check_interval: Duration,
     pauses: Pauses,
+    unsaved_updates: UnsavedUpdates,
 }
 
 impl ContextData {
@@ -291,7 +294,33 @@ impl ContextData {
             vault,
             check_interval,
             pauses: Pauses::default(),
+            unsaved_updates: UnsavedUpdates::default(),
         }
+    }
+}
+
+/// When a Secret was written, by the uid of its WardenSecret, until that is in the status. Without this,
+/// the time would be lost if the status cannot be written: the next check finds nothing to change.
+#[derive(Default)]
+struct UnsavedUpdates(std::sync::Mutex<HashMap<String, String>>);
+
+impl UnsavedUpdates {
+    fn add(&self, warden_secret: &WardenSecret) {
+        let uid = warden_secret.uid().unwrap_or_default();
+        self.lock().insert(uid, Timestamp::now().to_string());
+    }
+
+    fn get(&self, warden_secret: &WardenSecret) -> Option<String> {
+        let uid = warden_secret.uid().unwrap_or_default();
+        self.lock().get(&uid).cloned()
+    }
+
+    fn remove(&self, warden_secret: &WardenSecret) {
+        self.lock().remove(&warden_secret.uid().unwrap_or_default());
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HashMap<String, String>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -314,6 +343,7 @@ async fn reconcile(
         context
             .pauses
             .remove(&warden_secret.uid().unwrap_or_default());
+        context.unsaved_updates.remove(&warden_secret);
         return Ok(Action::await_change());
     }
     if let Some(delay) = context.pauses.remaining(&warden_secret) {
@@ -334,6 +364,7 @@ async fn reconcile(
                 reason: None,
             }],
             observed_generation: warden_secret.meta().generation,
+            last_updated: None,
         };
         patch_status(&warden_secret_api, &name, &new_status).await?;
         add_finalizer(&warden_secret_api, &name).await?;
@@ -352,37 +383,66 @@ async fn reconcile(
                 namespace, name, err
             );
             let problem = Some(("Could not fetch secret", err.to_string()));
-            update_status(&warden_secret_api, &warden_secret, status, problem).await?;
+            update_status(
+                &warden_secret_api,
+                &warden_secret,
+                status,
+                &context.unsaved_updates,
+                problem,
+            )
+            .await?;
             let delay = context.pauses.after_failure(&warden_secret, vault_retry_in);
             return Ok(Action::requeue(delay));
         }
     };
 
     let data = secret::data_of(item);
-    if let Err(err) = write_secret(client, &warden_secret, &namespace, &name, &data).await {
-        let problem = Some(("Could not write secret", err.to_string()));
-        if let Err(err) = update_status(&warden_secret_api, &warden_secret, status, problem).await {
-            error!(
-                "Could not update the status of WardenSecret {}/{}: {}",
-                namespace, name, err
-            );
+    match write_secret(client.clone(), &warden_secret, &namespace, &name, &data).await {
+        Ok(Some(change)) => {
+            context.unsaved_updates.add(&warden_secret);
+            events::publish(client, &warden_secret, change).await;
         }
-        return Err(err);
+        Ok(None) => {}
+        Err(err) => {
+            let problem = Some(("Could not write secret", err.to_string()));
+            if let Err(err) = update_status(
+                &warden_secret_api,
+                &warden_secret,
+                status,
+                &context.unsaved_updates,
+                problem,
+            )
+            .await
+            {
+                error!(
+                    "Could not update the status of WardenSecret {}/{}: {}",
+                    namespace, name, err
+                );
+            }
+            return Err(err);
+        }
     }
-    update_status(&warden_secret_api, &warden_secret, status, None).await?;
+    update_status(
+        &warden_secret_api,
+        &warden_secret,
+        status,
+        &context.unsaved_updates,
+        None,
+    )
+    .await?;
     context.pauses.after_success(&warden_secret);
     Ok(Action::requeue(context.check_interval))
 }
 
 /// Creates the Secret, or changes what differs from the item. Starts again if someone else changes
-/// the Secret at the same time.
+/// the Secret at the same time. Returns what changed, or nothing if the Secret was already right.
 async fn write_secret(
     client: Client,
     warden_secret: &Arc<WardenSecret>,
     namespace: &str,
     name: &str,
     data: &BTreeMap<String, ByteString>,
-) -> Result<(), Error> {
+) -> Result<Option<Change>, Error> {
     for _ in 0..2 {
         match try_write_secret(client.clone(), warden_secret, namespace, name, data).await {
             // It was changed or created (409), or deleted (404).
@@ -403,7 +463,7 @@ async fn try_write_secret(
     namespace: &str,
     name: &str,
     data: &BTreeMap<String, ByteString>,
-) -> Result<(), Error> {
+) -> Result<Option<Change>, Error> {
     let secret_api: Api<Secret> = Api::namespaced(client, namespace);
     let owner_ref = create_owner_ref_for(warden_secret)?;
     let type_ = &warden_secret.spec.type_;
@@ -432,7 +492,7 @@ async fn try_write_secret(
             .await
             .map_err(Error::WriteSecretError)?;
         info!("Created Secret {}/{}", namespace, name);
-        return Ok(());
+        return Ok(Some(Change::created(data.keys())));
     };
     if let Some(changes) = secret::changes(&existing, type_, data, &owner_ref) {
         secret_api
@@ -457,8 +517,9 @@ async fn try_write_secret(
                 unknown.join(", ")
             );
         }
+        return Ok(Some(Change::updated(&changes)));
     }
-    Ok(())
+    Ok(None)
 }
 
 fn create_owner_ref_for(warden_secret: &Arc<WardenSecret>) -> Result<OwnerReference, Error> {
@@ -504,38 +565,53 @@ pub async fn patch_status(
         "kind": get_kind(),
         "status": status
     });
-    let patch: Patch<&Value> = Patch::Apply(&status_json);
-    let pp = PatchParams::apply("warden-secret-operator").force();
+    // Not a server-side apply: Kubernetes refuses that if the installed CRD is older and does not have
+    // every field. Here it ignores those fields.
+    let patch: Patch<&Value> = Patch::Merge(&status_json);
+    let pp = PatchParams::default();
     let o = warden_secret_api.patch_status(name, &pp, &patch).await?;
     Ok(o)
 }
 
-/// Sets the `Ready` condition from the problem, a message and a reason, if there is one. Writes the
+/// Sets the `Ready` condition from the problem, a message and a reason, if there is one, and the time
+/// of the last update if that is not in the status yet. Writes the
 /// status only if it changes, because every write causes a reconciliation.
 async fn update_status(
     warden_secret_api: &Api<WardenSecret>,
     warden_secret: &WardenSecret,
     current: Option<WardenSecretStatus>,
+    unsaved_updates: &UnsavedUpdates,
     problem: Option<(&str, String)>,
 ) -> Result<(), Error> {
-    let status = status_with(current.clone(), warden_secret.meta().generation, problem);
+    let status = status_with(
+        current.clone(),
+        warden_secret.meta().generation,
+        unsaved_updates.get(warden_secret),
+        problem,
+    );
     if current.as_ref() != Some(&status) {
         patch_status(warden_secret_api, &warden_secret.name_any(), &status).await?;
     }
+    unsaved_updates.remove(warden_secret);
     Ok(())
 }
 
 fn status_with(
     current: Option<WardenSecretStatus>,
     generation: Option<i64>,
+    updated_at: Option<String>,
     problem: Option<(&str, String)>,
 ) -> WardenSecretStatus {
     let mut status = current.unwrap_or_else(|| WardenSecretStatus {
         conditions: vec![],
         start_time: Some(Timestamp::now().to_string()),
         observed_generation: None,
+        last_updated: None,
     });
     status.observed_generation = generation;
+    if updated_at.is_some() {
+        status.last_updated = updated_at;
+    }
     let ready = match problem {
         Some(_) => ConditionStatus::False,
         None => ConditionStatus::True,
@@ -769,15 +845,15 @@ mod tests {
     #[test]
     fn status_changes_only_when_something_differs() {
         let failed = |reason: &str| Some(("Could not fetch secret", reason.to_owned()));
-        let first = status_with(None, Some(1), failed("one"));
+        let first = status_with(None, Some(1), None, failed("one"));
         let mut earlier = first.clone();
         earlier.conditions[0].last_transition = "earlier".to_owned();
         assert_eq!(
-            status_with(Some(earlier.clone()), Some(1), failed("one")),
+            status_with(Some(earlier.clone()), Some(1), None, failed("one")),
             earlier
         );
 
-        let other_reason = status_with(Some(earlier.clone()), Some(2), failed("two"));
+        let other_reason = status_with(Some(earlier.clone()), Some(2), None, failed("two"));
         assert_eq!(other_reason.observed_generation, Some(2));
         assert_eq!(other_reason.start_time, earlier.start_time);
         let [condition] = &other_reason.conditions[..] else {
@@ -786,10 +862,61 @@ mod tests {
         assert_eq!(condition.last_transition, "earlier");
         assert_eq!(condition.reason.as_deref(), Some("two"));
 
-        let ready = status_with(Some(earlier), Some(2), None);
+        let ready = status_with(Some(earlier), Some(2), Some("now".to_owned()), None);
         let condition = &ready.conditions[0];
         assert_eq!(condition.status, ConditionStatus::True);
         assert_ne!(condition.last_transition, "earlier");
         assert_eq!((&condition.message, &condition.reason), (&None, &None));
+
+        // The time of the last update stays until the Secret is written again.
+        assert_eq!(first.last_updated, None);
+        assert_eq!(ready.last_updated.as_deref(), Some("now"));
+        for problem in [None, failed("one")] {
+            let later = status_with(Some(ready.clone()), Some(2), None, problem);
+            assert_eq!(later.last_updated, ready.last_updated);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_time_of_an_update_survives_a_failed_status_write() {
+        const PATH: &str = "/apis/tomjo.net/v2/namespaces/default/wardensecrets/test/status";
+        let object = json!({
+            "apiVersion": get_api_version(),
+            "kind": get_kind(),
+            "metadata": {"name": "test", "namespace": "default", "uid": "me"},
+            "spec": {"type": "Opaque", "item": "/test"},
+        });
+        let warden_secret: WardenSecret = serde_json::from_value(object.clone()).unwrap();
+        let patches = Arc::new(SyncMutex::new(vec![]));
+        let received = patches.clone();
+        let write = move |body: String| async move {
+            let mut received = received.lock().unwrap();
+            received.push(serde_json::from_str::<Value>(&body).unwrap());
+            match received.len() {
+                1 => (
+                    StatusCode::FORBIDDEN,
+                    json!({"status": "Failure", "message": "", "reason": "Forbidden", "code": 403})
+                        .to_string(),
+                ),
+                _ => (StatusCode::OK, object.to_string()),
+            }
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new().route(PATH, axum::routing::patch(write));
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let client = Client::try_from(kube::Config::new(url.parse().unwrap())).unwrap();
+        let api = Api::namespaced(client, "default");
+
+        let unsaved = UnsavedUpdates::default();
+        unsaved.add(&warden_secret);
+        let written_at = unsaved.get(&warden_secret).unwrap();
+        let update = || update_status(&api, &warden_secret, None, &unsaved, None);
+        assert!(update().await.is_err());
+        update().await.unwrap();
+        assert_eq!(unsaved.get(&warden_secret), None);
+        let patches = patches.lock().unwrap();
+        assert_eq!(patches.len(), 2);
+        assert_eq!(patches[1]["status"]["lastUpdated"], json!(written_at));
     }
 }
