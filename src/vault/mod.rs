@@ -19,7 +19,7 @@ use uuid::Uuid;
 use crate::{backoff, logging};
 
 #[cfg(test)]
-mod tests;
+pub mod tests;
 
 const DEFAULT_URL: &str = "https://vault.bitwarden.com";
 const DEFAULT_EU_URL: &str = "https://vault.bitwarden.eu";

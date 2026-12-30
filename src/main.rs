@@ -40,6 +40,8 @@ use crate::vault::VaultClient;
 mod backoff;
 mod conversion;
 mod crd;
+#[cfg(test)]
+mod e2e;
 mod logging;
 mod pauses;
 mod secret;

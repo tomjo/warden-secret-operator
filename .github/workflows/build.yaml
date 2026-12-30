@@ -35,10 +35,13 @@ jobs:
         run: rustup toolchain install --no-self-update
       - name: Set up cargo cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: tests
       - name: Check formatting
         run: cargo fmt --check
       - name: Tests
-        run: cargo test --locked -- --include-ignored
+        # The end-to-end test has a job of its own
+        run: cargo test --locked -- --include-ignored --skip end_to_end
 
   image:
     name: Image (${{ matrix.arch }})
@@ -97,3 +100,36 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
+
+  e2e:
+    name: End-to-end test
+    needs: image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Download tested image
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image-amd64
+          path: ${{ runner.temp }}
+      - name: Load image
+        env:
+          ARCHIVE: ${{ runner.temp }}/image-amd64.tar
+        run: docker load --input "$ARCHIVE"
+      - name: Install Rust toolchain
+        run: rustup toolchain install --no-self-update
+      - name: Set up cargo cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # The job with the other tests saves it
+          shared-key: tests
+          save-if: false
+      # kind and kubectl are already on the runner
+      - name: End-to-end test
+        run: .github/e2e-test.sh warden-secret-operator:amd64

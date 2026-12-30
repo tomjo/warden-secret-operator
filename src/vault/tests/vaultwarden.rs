@@ -26,6 +26,13 @@ impl Drop for Container {
     }
 }
 
+impl Container {
+    /// The address on this computer. Docker chooses the port, and another one after some changes.
+    fn url(&self) -> String {
+        format!("http://{}", docker(&["port", &self.0, "80/tcp"]))
+    }
+}
+
 fn docker(args: &[&str]) -> String {
     let output = Command::new("docker").args(args).output().unwrap();
     let error = String::from_utf8_lossy(&output.stderr);
@@ -102,9 +109,8 @@ impl Vaultwarden {
             "--env=LOGIN_RATELIMIT_MAX_BURST=1000",
             IMAGE,
         ]));
-        let url = format!("http://{}", docker(&["port", &container.0, "80/tcp"]));
         let mut server = Vaultwarden {
-            url,
+            url: container.url(),
             container,
             http: reqwest::Client::new(),
             token: String::new(),
@@ -119,6 +125,20 @@ impl Vaultwarden {
 
     pub fn stop(&self) {
         docker(&["stop", "--time=1", &self.container.0]);
+    }
+
+    pub fn start_again(&mut self) {
+        docker(&["start", &self.container.0]);
+        self.url = self.container.url();
+    }
+
+    /// Connects the container to another Docker network, and returns its address there.
+    pub fn join_network(&mut self, network: &str) -> String {
+        docker(&["network", "connect", network, &self.container.0]);
+        self.url = self.container.url();
+        let format = format!("{{{{(index .NetworkSettings.Networks {network:?}).IPAddress}}}}");
+        let address = docker(&["inspect", "--format", &format, &self.container.0]);
+        format!("http://{address}")
     }
 
     async fn wait_until_ready(&self) {

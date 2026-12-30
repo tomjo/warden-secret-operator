@@ -1,4 +1,4 @@
-mod vaultwarden;
+pub mod vaultwarden;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
