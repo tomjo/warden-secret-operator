@@ -40,7 +40,7 @@ rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem
 reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls-manual-roots"] }
 # For creating test accounts, with the versions that rbw uses
 rand_08 = { package = "rand", version = "0.8" }
-rsa = "0.9"
+rsa = "0.10"
 sha1 = "0.10"
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
