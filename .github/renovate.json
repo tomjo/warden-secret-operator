@@ -2,8 +2,7 @@
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": [
     "config:base",
-    ":disableDependencyDashboard",
-    ":pinSkipCi"
+    ":disableDependencyDashboard"
   ],
   "labels": [
     "renovate"
@@ -46,6 +45,12 @@
         "webpki-roots"
       ],
       "groupName": "rustls packages"
+    },
+    {
+      "description": "The Dockerfile and rust-toolchain.toml must use the same Rust version",
+      "matchManagers": ["dockerfile", "rust-toolchain"],
+      "matchDepNames": ["rust"],
+      "groupName": "Rust version"
     }
   ]
 }

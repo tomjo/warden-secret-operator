@@ -141,3 +141,21 @@ docker buildx build --platform linux/arm64 --load -t warden-secret-operator .
 
 Use `linux/amd64` for a PC or server and `linux/arm64` for example for a Raspberry Pi with a 64-bit system.
 Either can be built on the other. Running an image of another architecture needs QEMU, building it does not.
+
+`.github/smoke-test.sh IMAGE ARCH` starts an image and checks that the operator in it works, without a cluster or vault.
+It needs `curl` and `jq`:
+
+```shell
+.github/smoke-test.sh warden-secret-operator arm64
+```
+
+### Verifying the published image
+
+The image of a release is signed with [cosign](https://github.com/sigstore/cosign) by the release workflow, starting
+with the release after v0.3.1. To check release `v0.4.0` with cosign 3:
+
+```shell
+cosign verify ghcr.io/tomjo/warden-secret-operator:v0.4.0 \
+  --certificate-identity https://github.com/tomjo/warden-secret-operator/.github/workflows/release.yaml@refs/tags/v0.4.0 \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```

@@ -1,128 +1,99 @@
 name: Build
 on:
-  workflow_dispatch:
-    inputs:
-      version:
-        required: true
-        type: string
-      upload:
-        required: false
-        type: boolean
-        default: false
-      sign:
-        required: false
-        type: boolean
-        default: false
   workflow_call:
     inputs:
       version:
         required: true
         type: string
-      upload:
-        required: false
-        type: boolean
-        default: false
-      sign:
-        required: false
-        type: boolean
-        default: false
 
 defaults:
   run:
     shell: bash
 
-permissions:
-  contents: write
-  pull-requests: write
-  packages: write
-  id-token: write
-
-env:
-  REGISTRY: ghcr.io
-  IMAGE_NAME: ${{ github.repository }}
+permissions: {}
 
 jobs:
-  build:
-    runs-on: ubuntu-22.04
-    timeout-minutes: 10
+  test:
+    name: Tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
     steps:
       - name: Checkout
-        uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11 # v4.1.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: '0'
+          persist-credentials: false
+      - name: Check that the Dockerfile uses the Rust version of rust-toolchain.toml
+        run: |
+          version="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
+          echo "rust-toolchain.toml: ${version}"
+          grep '^FROM .*rust:' Dockerfile
+          grep -qF " rust:${version}-" Dockerfile
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@be73d7920c329f220ce78e0234b8f96b7ae60248 # v1
-        with:
-          toolchain: 1.98.1
-          components: rustfmt, clippy
-      - name: Show version information (Rust, cargo, GCC)
-        shell: bash
-        run: |
-          gcc --version || true
-          rustup -V
-          rustup toolchain list
-          rustup default
-          cargo -V
-          rustc -V
+        # Installs what rust-toolchain.toml asks for
+        run: rustup toolchain install --no-self-update
       - name: Set up cargo cache
-        uses: Swatinem/rust-cache@23bce251a8cd2ffc3c1075eaa2367cf899916d84 # v2.7.3
-        with:
-          # Use a custom prefix-key to force a fresh start.
-          prefix-key: "v2024.03-rust"
-      - name: Build
-        run: |
-          cargo build --verbose --release
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Check formatting
+        run: cargo fmt --check
       - name: Tests
-        run: |
-          cargo test --verbose
-      - name: Upload binary
-        if: ${{ inputs.upload }}
-        uses: actions/upload-artifact@5d5d22a31266ced268874388b861e4b58bb5c2f3 # v4.3.1
+        run: cargo test --locked -- --include-ignored
+
+  image:
+    name: Image (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          name: warden-secret-operator
-          path: target/release/warden-secret-operator
-      - name: Add binary to release
-        if: ${{ github.event_name == 'release' && inputs.upload }}
-        uses: softprops/action-gh-release@de2c0eb89ae2a093876385947365aca7b0e5f844 # v0.1.15
-        with:
-          tag_name: ${{ inputs.version }}
-          files: |
-            warden-secret-operator
-      - name: Install cosign
-        if: ${{ inputs.sign }}
-        uses: sigstore/cosign-installer@e1523de7571e31dbe865fd2e80c5c7c23ae71eb4 # v3.4.0
-        with:
-          cosign-release: 'v2.1.1'
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@68827325e0b33c7199eb31dd4e31fbe9023e06e3 # v3.0.0
+          persist-credentials: false
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@2b51285047da1547ffb1b2203d8be4c0af6b1f20 # v3.2.0
-      - name: Registry login
-        uses: docker/login-action@e92390c5fb421da1463c202d546fed0ec5c39f20 # v3.1.0
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Extract docker metadata (tags, labels)
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Extract docker metadata (labels)
         id: meta
-        uses: docker/metadata-action@8e5442c4ef9f78752691e2d8f8d19755c6f78e81 # v5.5.1
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
-          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
-      - name: Build and push
-        id: build-and-push
-        uses: docker/build-push-action@2cdde995de11925a030ce8070c3d77a52ffcf1c0 # v5.3.0
+          labels: |
+            org.opencontainers.image.version=${{ inputs.version }}
+      - name: Build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
-          platforms: linux/amd64,linux/arm64
-          push: ${{ inputs.upload }}
-          tags: ${{ steps.meta.outputs.tags }}
+          platforms: linux/${{ matrix.arch }}
+          tags: warden-secret-operator:${{ matrix.arch }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-      - name: Sign image
-        if: ${{ inputs.sign }}
+          # An archive that Docker can load and that can be published later without changing the digest.
+          # Docker cannot load it with a provenance attestation inside.
+          outputs: type=docker,oci-mediatypes=true,dest=${{ runner.temp }}/image-${{ matrix.arch }}.tar
+          provenance: false
+          cache-from: type=gha,scope=image-${{ matrix.arch }}
+          cache-to: type=gha,scope=image-${{ matrix.arch }},mode=max,ignore-error=true
+      - name: Load image
         env:
-          TAGS: ${{ steps.meta.outputs.tags }}
-          DIGEST: ${{ steps.build-and-push.outputs.digest }}
-        run: echo "${TAGS}" | xargs -I {} cosign sign --yes {}@${DIGEST}
-
+          ARCHIVE: ${{ runner.temp }}/image-${{ matrix.arch }}.tar
+        run: docker load --input "$ARCHIVE"
+      - name: Smoke test
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: .github/smoke-test.sh "warden-secret-operator:${ARCH}" "$ARCH"
+      # Only tested images get here. Later jobs use this archive instead of building again.
+      - name: Upload image
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-${{ matrix.arch }}
+          path: ${{ runner.temp }}/image-${{ matrix.arch }}.tar
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7

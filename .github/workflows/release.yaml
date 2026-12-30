@@ -9,20 +9,111 @@ defaults:
   run:
     shell: bash
 
-permissions:
-  contents: write
-  pull-requests: write
-  packages: write
-  id-token: write
+permissions: {}
+
+# One release at a time, because each one moves the tag `latest`.
+concurrency:
+  group: release
+  # Without this, a third release would cancel the one that is waiting.
+  queue: max
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}
 
 jobs:
   determine_version:
-    uses: ./.github/workflows/determine_version.yaml
+    permissions:
+      contents: read
+    uses: $/.github/workflows/determine_version.yaml
   build:
     needs: determine_version
-    uses: ./.github/workflows/build.yaml
+    permissions:
+      contents: read
+    uses: $/.github/workflows/build.yaml
     with:
       version: ${{ needs.determine_version.outputs.version }}
-      upload: true
-      sign: true
-    secrets: inherit
+
+  # Runs only when the tests and the images of all architectures passed.
+  publish:
+    name: Publish image
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      packages: write # to push the image
+      id-token: write # to sign without a key
+    steps:
+      - name: Download tested images
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: image-*
+          merge-multiple: true
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          # Newer than the default of the action, because 3.1.6 fixed vulnerabilities
+          cosign-release: 'v3.1.7'
+      - name: Registry login
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      # For a release these are the name of the git tag and `latest`.
+      - name: Extract docker metadata (tags)
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.IMAGE }}
+      - name: Publish
+        id: publish
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          sources=()
+          for arch in amd64 arm64; do
+            digest="$(tar -xOf "image-${arch}.tar" index.json | jq -er '.manifests[0].digest')"
+            skopeo copy --preserve-digests "oci-archive:image-${arch}.tar" "docker://${IMAGE}@${digest}"
+            sources+=("${IMAGE}@${digest}")
+          done
+          tags=()
+          while read -r tag; do
+            tags+=(--tag "$tag")
+          done <<< "$TAGS"
+          docker buildx imagetools create --metadata-file metadata.json "${tags[@]}" "${sources[@]}"
+          digest="$(jq -er '."containerimage.descriptor".digest' metadata.json)"
+          docker buildx imagetools inspect "${IMAGE}@${digest}"
+          echo "digest=${digest}" >> "$GITHUB_OUTPUT"
+      - name: Sign image
+        env:
+          DIGEST: ${{ steps.publish.outputs.digest }}
+        # Recursive: also signs the image of each architecture
+        run: cosign sign --yes --recursive "${IMAGE}@${DIGEST}"
+
+  binaries:
+    name: Add binaries to release
+    if: ${{ github.event_name == 'release' }}
+    needs: publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write # to add files to the release
+    steps:
+      - name: Download tested images
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: image-*
+          merge-multiple: true
+      - name: Copy binaries out of the images
+        run: |
+          for arch in amd64 arm64; do
+            docker load --input "image-${arch}.tar"
+            container="$(docker create --platform "linux/${arch}" "warden-secret-operator:${arch}")"
+            docker cp "${container}:/warden-secret-operator" "warden-secret-operator-linux-${arch}"
+          done
+      - name: Add binaries to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: gh release upload "$TAG" --clobber warden-secret-operator-linux-amd64 warden-secret-operator-linux-arm64
