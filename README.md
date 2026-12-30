@@ -128,8 +128,12 @@ spec:
 
 ### Tests
 
-`cargo test` runs the fast tests. `cargo test -- --include-ignored` also runs the tests that start a throwaway
-Vaultwarden, which needs Docker.
+`cargo test` runs the fast tests. `cargo test -- --include-ignored --skip end_to_end` also runs the tests that start a
+throwaway Vaultwarden, which needs Docker.
+
+`.github/e2e-test.sh IMAGE` tests an image in a throwaway Kubernetes cluster, with the files from `deploy/`. It also
+needs [kind](https://kind.sigs.k8s.io) and `kubectl`, and does not use your own kubectl configuration.
+If the cluster does not start while others are running, `fs.inotify.max_user_instances` is probably too low.
 
 ### Building the image
 
