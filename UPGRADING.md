@@ -6,7 +6,7 @@
   works, but the field is missing.
 * Allow the operator to `create` `events` in the API group `events.k8s.io`, as in
   `deploy/manifests/bitwarden-operator.rbac.yaml`. Without it the operator works, but logs a warning for each change of
-  a Secret.
+  a Secret and each new problem.
 
 ## From v0.3.1
 

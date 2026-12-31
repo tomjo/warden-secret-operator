@@ -382,7 +382,7 @@ async fn reconcile(
                 "Could not fetch the vault item for WardenSecret {}/{}: {}",
                 namespace, name, err
             );
-            let problem = Some(("Could not fetch secret", err.to_string()));
+            let problem = Some((events::FETCH_PROBLEM, err.to_string()));
             update_status(
                 &warden_secret_api,
                 &warden_secret,
@@ -404,7 +404,7 @@ async fn reconcile(
         }
         Ok(None) => {}
         Err(err) => {
-            let problem = Some(("Could not write secret", err.to_string()));
+            let problem = Some((events::WRITE_PROBLEM, err.to_string()));
             if let Err(err) = update_status(
                 &warden_secret_api,
                 &warden_secret,
@@ -574,8 +574,8 @@ pub async fn patch_status(
 }
 
 /// Sets the `Ready` condition from the problem, a message and a reason, if there is one, and the time
-/// of the last update if that is not in the status yet. Writes the
-/// status only if it changes, because every write causes a reconciliation.
+/// of the last update if that is not in the status yet. Writes the status only if it changes, because
+/// every write causes a reconciliation. Creates an event if a problem starts, changes or ends.
 async fn update_status(
     warden_secret_api: &Api<WardenSecret>,
     warden_secret: &WardenSecret,
@@ -591,6 +591,10 @@ async fn update_status(
     );
     if current.as_ref() != Some(&status) {
         patch_status(warden_secret_api, &warden_secret.name_any(), &status).await?;
+        if let Some(change) = Change::of_status(current.as_ref(), &status) {
+            let client = warden_secret_api.clone().into_client();
+            events::publish(client, warden_secret, change).await;
+        }
     }
     unsaved_updates.remove(warden_secret);
     Ok(())

@@ -317,6 +317,47 @@ async fn end_to_end() {
     };
     let updated_at = last_updated();
     assert!(updated_at.is_string(), "{updated_at}");
+    kubectl(&[
+        "apply",
+        "--filename=deploy/manifests/bitwarden-operator.rbac.yaml",
+    ]);
+    wait_until("events are allowed again", || {
+        let verb = ["auth", "can-i", "create", "events.events.k8s.io", &user];
+        try_kubectl(&verb, "").is_ok()
+    })
+    .await;
+    // Kubernetes does not allow another type for an existing Secret.
+    for (type_, expected) in [("other", "False"), ("Opaque", "True")] {
+        let patch = json!({"spec": {"type": type_}}).to_string();
+        let resource = "wardensecrets.v2.tomjo.net";
+        kubectl(&[
+            "patch",
+            resource,
+            "converted",
+            "--type=merge",
+            "--patch",
+            &patch,
+        ]);
+        wait_until(&format!("type {type_} gives {expected}"), || {
+            ready("converted").0 == expected
+        })
+        .await;
+    }
+
+    // One event for each problem, also after several attempts.
+    let count = |name: &str, reason: &str, note: &str| {
+        let events = events(name).into_iter();
+        events
+            .filter(|event| event.0 == reason && event.1.contains(note))
+            .count()
+    };
+    assert_eq!(count("missing", "FetchFailed", ""), 1);
+    // The operator creates an event just after it writes the status.
+    wait_until("the refused type and its end have an event", || {
+        ["WriteFailed", "Recovered"].map(|reason| count("converted", reason, "")) == [1, 1]
+    })
+    .await;
+
     vault.stop();
     wait_until("the outage is reported", || {
         ready("new").1.contains("could not reach")
@@ -326,6 +367,12 @@ async fn end_to_end() {
     vault.start_again();
     wait_until("the operator recovers", || ready("new").0 == "True").await;
     assert_eq!(last_updated(), updated_at);
+    wait_until("the end of the outage has an event", || {
+        count("new", "Recovered", "") == 1
+    })
+    .await;
+    // More than one if the network gives another error later.
+    assert!(count("new", "FetchFailed", "could not reach") >= 1);
     assert_eq!(secret("new"), with_mine);
 
     let namespace = format!("--namespace={NAMESPACE}");
