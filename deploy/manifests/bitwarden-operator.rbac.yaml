@@ -19,7 +19,7 @@ rules:
   - apiGroups: [""]
     resources: ["secrets"]
     verbs: ["get", "list", "watch", "create", "patch", "delete"]
-  # For showing changes of a Secret in "kubectl describe wardensecret".
+  # For showing changes of a Secret and problems in "kubectl describe wardensecret".
   - apiGroups: ["events.k8s.io"]
     resources: ["events"]
     verbs: ["create"]
