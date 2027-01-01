@@ -8,7 +8,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 use super::*;
-use vaultwarden::{NewItem, Vaultwarden, PASSWORD, USER};
+use vaultwarden::{NewItem, PASSWORD, USER, Vaultwarden};
 
 fn client(url: &str, settings: &[(&str, &str)]) -> VaultClient {
     let defaults = [("url", url), ("user", USER), ("pass", PASSWORD)];

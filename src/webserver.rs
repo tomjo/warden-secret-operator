@@ -88,7 +88,7 @@ async fn serve(listener: TcpListener, tls: Option<&TlsPaths>) -> io::Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::{json, Value};
+    use serde_json::{Value, json};
     use std::fs;
     use std::path::Path;
 

@@ -4,7 +4,7 @@ use axum::{Json, Router};
 use k8s_openapi::jiff::Timestamp;
 use kube::core::conversion::{ConversionRequest, ConversionResponse, ConversionReview};
 use kube::core::response::Status;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 /// Routes of the web server: only the CRD conversion webhook.
 pub fn router() -> Router {
@@ -41,7 +41,7 @@ async fn convert_all(req: ConversionRequest) -> ConversionResponse {
         let converted_object = match convert(obj, desired_api_version) {
             Ok(converted_value) => converted_value,
             Err(err) => {
-                return res.failure(Status::failure(err.message.as_ref(), "ConversionFailure"));
+                return res.failure(Status::failure(&err, "ConversionFailure"));
             }
         };
         converted_objects.push(converted_object);
@@ -49,23 +49,19 @@ async fn convert_all(req: ConversionRequest) -> ConversionResponse {
     res.success(converted_objects)
 }
 
-fn convert(mut request_obj: Value, desired_api_version: &str) -> Result<Value, Status> {
+/// The error is the message for the response.
+fn convert(mut request_obj: Value, desired_api_version: &str) -> Result<Value, String> {
     let current_api_version: String = request_obj
         .as_object()
-        .map(|x| x.get("apiVersion"))
-        .flatten()
-        .map(|x| x.as_str())
-        .flatten()
-        .ok_or(Status::failure(
-            "No apiVersion in request",
-            "ConversionRequestInvalid",
-        ))?
+        .and_then(|x| x.get("apiVersion"))
+        .and_then(|x| x.as_str())
+        .ok_or("No apiVersion in request")?
         .to_string();
 
     if current_api_version == desired_api_version {
-        return Err(Status::failure(
-            format!("Already at desired API version {}", desired_api_version).as_ref(),
-            "AlreadyAtDesiredAPIVersion",
+        return Err(format!(
+            "Already at desired API version {}",
+            desired_api_version
         ));
     }
     match desired_api_version {
@@ -83,11 +79,11 @@ fn convert(mut request_obj: Value, desired_api_version: &str) -> Result<Value, S
 
                 if let Some(conditions) = request_obj["status"]["conditions"].as_array_mut() {
                     for condition in conditions {
-                        if let Some(condition_type) = condition["type"].as_str() {
-                            if condition_type == "Ready" {
-                                condition["status"] = conv_status_to_bool(&condition["status"]);
-                                break;
-                            }
+                        if let Some(condition_type) = condition["type"].as_str()
+                            && condition_type == "Ready"
+                        {
+                            condition["status"] = conv_status_to_bool(&condition["status"]);
+                            break;
                         }
                     }
                 }
@@ -98,13 +94,9 @@ fn convert(mut request_obj: Value, desired_api_version: &str) -> Result<Value, S
                 );
                 Ok(request_obj)
             }
-            _ => Err(Status::failure(
-                format!(
-                    "Unsupported API conversion from {} to {}",
-                    current_api_version, desired_api_version
-                )
-                .as_ref(),
-                "UnsupportedAPIConversion",
+            _ => Err(format!(
+                "Unsupported API conversion from {} to {}",
+                current_api_version, desired_api_version
             )),
         },
         "tomjo.net/v2" => match current_api_version.as_str() {
@@ -126,11 +118,11 @@ fn convert(mut request_obj: Value, desired_api_version: &str) -> Result<Value, S
 
                 if let Some(conditions) = request_obj["status"]["conditions"].as_array_mut() {
                     for condition in conditions {
-                        if let Some(condition_type) = condition["type"].as_str() {
-                            if condition_type == "Ready" {
-                                condition["status"] = conv_status_to_str(&condition["status"]);
-                                break;
-                            }
+                        if let Some(condition_type) = condition["type"].as_str()
+                            && condition_type == "Ready"
+                        {
+                            condition["status"] = conv_status_to_str(&condition["status"]);
+                            break;
                         }
                     }
                 }
@@ -141,19 +133,12 @@ fn convert(mut request_obj: Value, desired_api_version: &str) -> Result<Value, S
                 );
                 Ok(request_obj)
             }
-            _ => Err(Status::failure(
-                format!(
-                    "Unsupported API conversion from {} to {}",
-                    current_api_version, desired_api_version
-                )
-                .as_ref(),
-                "UnsupportedAPIConversion",
+            _ => Err(format!(
+                "Unsupported API conversion from {} to {}",
+                current_api_version, desired_api_version
             )),
         },
-        _ => Err(Status::failure(
-            format!("Unsupported API version {}", desired_api_version).as_ref(),
-            "UnsupportedAPIVersion",
-        )),
+        _ => Err(format!("Unsupported API version {}", desired_api_version)),
     }
 }
 
@@ -169,30 +154,30 @@ fn trace_conversion(object: &Value, from: &str, to: &str) {
 }
 
 fn conv_status_to_bool(status: &Value) -> Value {
-    return if status.as_str() == Some("True") {
+    if status.as_str() == Some("True") {
         Value::Bool(true)
     } else if status.as_str() == Some("False") {
         Value::Bool(false)
     } else {
         Value::Bool(true)
-    };
+    }
 }
 
 fn conv_status_to_str(status: &Value) -> Value {
-    return if status.as_bool() == Some(true) {
+    if status.as_bool() == Some(true) {
         Value::String("True".to_string())
     } else if status.as_bool() == Some(false) {
         Value::String("False".to_string())
     } else {
         Value::String("Unknown".to_string())
-    };
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::body::{to_bytes, Body};
-    use axum::http::{header, Request, StatusCode};
+    use axum::body::{Body, to_bytes};
+    use axum::http::{Request, StatusCode, header};
     use tower::ServiceExt;
 
     async fn send(method: &str, path: &str, body: String) -> (StatusCode, Value) {

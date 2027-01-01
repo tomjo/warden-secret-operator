@@ -41,6 +41,8 @@ jobs:
           save-if: ${{ github.event_name != 'release' }}
       - name: Check formatting
         run: cargo fmt --check
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
       - name: Tests
         # The end-to-end test has a job of its own
         run: cargo test --locked -- --include-ignored --skip end_to_end

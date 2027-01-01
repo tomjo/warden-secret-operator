@@ -13,26 +13,26 @@ use config::Config;
 use const_format::formatcp;
 use futures::channel::mpsc;
 use futures::stream::{Stream, StreamExt};
+use k8s_openapi::ByteString;
 use k8s_openapi::api::core::v1::Secret;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, OwnerReference};
 use k8s_openapi::jiff::Timestamp;
-use k8s_openapi::ByteString;
+use kube::Resource;
+use kube::ResourceExt;
 use kube::api::{DeleteParams, Patch, PatchParams, PostParams};
 use kube::core::PartialObjectMeta;
 use kube::runtime::controller::Error as ControllerError;
 use kube::runtime::reflector::ObjectRef;
-use kube::runtime::watcher::{watcher, Config as WatcherConfig, Event};
-use kube::Resource;
-use kube::ResourceExt;
-use kube::{client::Client, runtime::controller::Action, runtime::Controller, Api};
-use serde_json::{json, Value};
-use tokio::signal::unix::{signal, SignalKind};
+use kube::runtime::watcher::{Config as WatcherConfig, Event, watcher};
+use kube::{Api, client::Client, runtime::Controller, runtime::controller::Action};
+use serde_json::{Value, json};
+use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::Mutex;
 use tokio::time::Duration;
 
 use crate::crd::{
-    get_api_version, get_kind, ApplyCondition, ConditionStatus, ConditionType, WardenSecret,
-    WardenSecretStatus,
+    ApplyCondition, ConditionStatus, ConditionType, WardenSecret, WardenSecretStatus,
+    get_api_version, get_kind,
 };
 use crate::events::Change;
 use crate::pauses::Pauses;
@@ -52,9 +52,9 @@ mod test_client;
 mod vault;
 mod webserver;
 
-const BW_OPERATOR_ENV_PREFIX: &'static str = "BW_OPERATOR";
-const ENV_CONFIG_PATH: &'static str = formatcp!("{}_CONFIG", BW_OPERATOR_ENV_PREFIX);
-const DEFAULT_CONFIG_PATH: &'static str = "config/config";
+const BW_OPERATOR_ENV_PREFIX: &str = "BW_OPERATOR";
+const ENV_CONFIG_PATH: &str = formatcp!("{}_CONFIG", BW_OPERATOR_ENV_PREFIX);
+const DEFAULT_CONFIG_PATH: &str = "config/config";
 const DEFAULT_INTERVAL: Duration = Duration::from_secs(300);
 /// Protects the vault server.
 const MIN_SYNC_INTERVAL: Duration = Duration::from_secs(30);
@@ -206,7 +206,7 @@ fn owner_of(secret: &ObjectMeta) -> Option<(String, ObjectRef<WardenSecret>)> {
 
 /// The file at the default path is optional. One that is there but cannot be read stays an error:
 /// ignoring it could send the password to the default server.
-fn config_file(path: Option<String>, default: &str) -> impl config::Source {
+fn config_file(path: Option<String>, default: &str) -> impl config::Source + use<> {
     let required = path.is_some() || may_exist(Path::new(default));
     if !required {
         info!("There is no configuration file, using only environment variables");

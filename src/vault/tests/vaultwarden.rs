@@ -4,14 +4,14 @@ use std::process::Command;
 use std::time::Duration;
 
 use rbw::api::KdfType;
-use rbw::cipherstring::{encrypt_bytes, random_key, CipherString};
+use rbw::cipherstring::{CipherString, encrypt_bytes, random_key};
 use rbw::identity::Identity;
 use rbw::locked::{Keys, Password};
-use reqwest::multipart::{Form, Part};
 use reqwest::Method;
+use reqwest::multipart::{Form, Part};
 use rsa::pkcs8::{EncodePrivateKey, EncodePublicKey};
 use rsa::{Oaep, PrivateKey, PublicKey};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 const IMAGE: &str = "vaultwarden/server:1.37.4@sha256:efb3cde962015fcc036b2ea625242248611943b27212ebf4392841fb30fad055";
 pub const USER: &str = "operator@example.test";
@@ -139,10 +139,10 @@ impl Vaultwarden {
 
     async fn wait_until_ready(&self) {
         for _ in 0..150 {
-            if let Ok(response) = self.http.get(format!("{}/alive", self.url)).send().await {
-                if response.status().is_success() {
-                    return;
-                }
+            if let Ok(response) = self.http.get(format!("{}/alive", self.url)).send().await
+                && response.status().is_success()
+            {
+                return;
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
         }

@@ -2,11 +2,11 @@
 
 use std::collections::BTreeMap;
 
+use k8s_openapi::ByteString;
 use k8s_openapi::api::core::v1::Secret;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::OwnerReference;
-use k8s_openapi::ByteString;
 use kube::ResourceExt;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::vault::Item;
 

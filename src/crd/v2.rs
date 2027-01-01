@@ -1,6 +1,6 @@
 use kube::CustomResource;
 use schemars::JsonSchema;
-use serde::{de, Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de};
 use serde_json::Value;
 
 /// Struct corresponding to the Specification (`spec`) part of the `WardenSecret` resource, directly
@@ -59,10 +59,11 @@ pub struct ApplyCondition {
 }
 
 /// Absence of condition should be interpreted as `Unknown`.
-#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq, JsonSchema)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq, JsonSchema, Default)]
 pub enum ConditionStatus {
     True,
     False,
+    #[default]
     Unknown,
 }
 
@@ -104,27 +105,16 @@ impl ConditionStatus {
     }
 }
 
-impl Default for ConditionStatus {
-    fn default() -> Self {
-        ConditionStatus::Unknown
-    }
-}
-
-#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq, JsonSchema)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq, JsonSchema, Default)]
 pub enum ConditionType {
     Ready,
 
     /// Catch all event that we don't emit (forwards compatible on api side)
     #[serde(other, skip_serializing)]
+    #[default]
     Unknown,
 }
 
-impl Default for ConditionType {
-    fn default() -> Self {
-        ConditionType::Unknown
-    }
-}
-
 pub fn get_api_version() -> &'static str {
-    return "tomjo.net/v2";
+    "tomjo.net/v2"
 }

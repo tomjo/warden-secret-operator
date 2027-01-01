@@ -163,6 +163,7 @@ mod tests {
     use kube::core::response::Status;
     use std::ffi::OsString;
     use std::os::unix::ffi::OsStringExt;
+    use std::process::Command;
     use tracing_subscriber::filter::LevelFilter as L;
 
     const OWN: &str = "warden_secret_operator::bw";
@@ -219,13 +220,25 @@ mod tests {
 
     #[test]
     fn config_errors_do_not_quote_environment_variables() {
-        let value = OsString::from_vec(b"hunter2\xff".to_vec());
+        // The library offers no other way to set a value that is not UTF-8 than the real environment.
+        // Changing that is unsafe while other tests run, so this test starts itself again with it.
+        const NAME: &str = "BW_OPERATOR_TEST_NOT_UTF8";
+        if env::var_os(NAME).is_none() {
+            let test = "logging::tests::config_errors_do_not_quote_environment_variables";
+            let output = Command::new(env::current_exe().unwrap())
+                .args(["--exact", test])
+                .env(NAME, OsString::from_vec(b"hunter2\xff".to_vec()))
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && text.contains("1 passed"),
+                "{text}"
+            );
+            return;
+        }
         let source = Environment::with_prefix("BW_OPERATOR");
-        // The library offers no other way to set a value that is not UTF-8 than the real environment,
-        // which other tests share. This name is used only here.
-        env::set_var("BW_OPERATOR_TEST_NOT_UTF8", value);
         let err = Config::builder().add_source(source).build().unwrap_err();
-        env::remove_var("BW_OPERATOR_TEST_NOT_UTF8");
         assert!(err.to_string().contains("hunter2"), "{err}");
         assert_eq!(
             describe_config_error(&err),

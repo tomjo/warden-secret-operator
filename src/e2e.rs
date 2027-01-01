@@ -7,9 +7,9 @@ use std::time::{Duration, Instant};
 
 use k8s_openapi::ByteString;
 use rbw::api::KdfType;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
-use crate::vault::tests::vaultwarden::{NewItem, Vaultwarden, PASSWORD, USER};
+use crate::vault::tests::vaultwarden::{NewItem, PASSWORD, USER, Vaultwarden};
 
 const NAMESPACE: &str = "warden-secret-operator";
 const OPERATOR: &str = "deployment/warden-secret-operator";

@@ -8,11 +8,11 @@ use std::time::{Duration, Instant};
 use config::Config;
 use k8s_openapi::ByteString;
 use rbw::api::SyncData;
-use rbw::cipherstring::{decrypt_bytes, CipherString};
+use rbw::cipherstring::{CipherString, decrypt_bytes};
 use rbw::db::{Attachment, Collection, Entry, Field};
 use rbw::identity::Identity;
 use rbw::locked::{Keys, Password, PrivateKey};
-use rustix::process::{getrlimit, setrlimit, Resource, Rlimit};
+use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -179,10 +179,10 @@ impl VaultClient {
         if self.session.is_some() && self.vault.is_some() {
             return Ok(());
         }
-        if let Some(failure) = &self.failure {
-            if Instant::now() < failure.retry_at {
-                return Err(failure.error.clone());
-            }
+        if let Some(failure) = &self.failure
+            && Instant::now() < failure.retry_at
+        {
+            return Err(failure.error.clone());
         }
         let mut result = self.log_in_and_sync().await;
         if result == Err(VaultError::SessionExpired) {
@@ -511,7 +511,9 @@ pub enum VaultError {
     UnexpectedResponse(String),
     #[error("could not decrypt data from the vault")]
     Decrypt,
-    #[error("item \"{0}\" must be written as \"collection/name\", or \"/name\" without a collection; the names themselves cannot contain a \"/\"")]
+    #[error(
+        "item \"{0}\" must be written as \"collection/name\", or \"/name\" without a collection; the names themselves cannot contain a \"/\""
+    )]
     InvalidItem(String),
     #[error("item \"{0}\" was not found in the vault")]
     ItemNotFound(String),
