@@ -10,7 +10,7 @@ use rbw::locked::{Keys, Password};
 use reqwest::multipart::{Form, Part};
 use reqwest::Method;
 use rsa::pkcs8::{EncodePrivateKey, EncodePublicKey};
-use rsa::{Oaep, RsaPrivateKey, RsaPublicKey};
+use rsa::{Oaep, PrivateKey, PublicKey};
 use serde_json::{json, Value};
 
 const IMAGE: &str = "vaultwarden/server:1.37.4@sha256:efb3cde962015fcc036b2ea625242248611943b27212ebf4392841fb30fad055";
@@ -47,7 +47,7 @@ pub struct Vaultwarden {
     token: String,
     user_id: String,
     user_keys: Keys,
-    private_key: RsaPrivateKey,
+    private_key: PrivateKey,
 }
 
 pub struct Organization {
@@ -75,13 +75,9 @@ pub fn encrypt(text: &[u8], keys: &Keys) -> String {
 }
 
 /// Encrypts for the owner of the private key, as is done with the keys of an organization.
-pub fn encrypt_for(content: &[u8], private_key: &RsaPrivateKey) -> String {
-    let encrypted = RsaPublicKey::from(private_key)
-        .encrypt(
-            &mut rand_08::rngs::OsRng,
-            Oaep::new::<sha1::Sha1>(),
-            content,
-        )
+pub fn encrypt_for(content: &[u8], private_key: &PrivateKey) -> String {
+    let encrypted = PublicKey::from(private_key)
+        .encrypt(&mut rand::rng(), Oaep::<sha1::Sha1>::new(), content)
         .unwrap();
     format!("4.{}", rbw::base64::encode(encrypted))
 }
@@ -90,8 +86,8 @@ fn key_bytes(keys: &Keys) -> Vec<u8> {
     [keys.enc_key(), keys.mac_key()].concat()
 }
 
-fn key_pair(private_key: &RsaPrivateKey, keys: &Keys) -> Value {
-    let public_key = RsaPublicKey::from(private_key).to_public_key_der().unwrap();
+fn key_pair(private_key: &PrivateKey, keys: &Keys) -> Value {
+    let public_key = PublicKey::from(private_key).to_public_key_der().unwrap();
     json!({
         "publicKey": rbw::base64::encode(public_key.as_bytes()),
         "encryptedPrivateKey": encrypt(private_key.to_pkcs8_der().unwrap().as_bytes(), keys),
@@ -112,11 +108,11 @@ impl Vaultwarden {
         let mut server = Vaultwarden {
             url: container.url(),
             container,
-            http: reqwest::Client::new(),
+            http: crate::test_client::builder().build().unwrap(),
             token: String::new(),
             user_id: String::new(),
             user_keys: random_key(),
-            private_key: RsaPrivateKey::new(&mut rand_08::rngs::OsRng, 2048).unwrap(),
+            private_key: PrivateKey::new(&mut rand::rng(), 2048).unwrap(),
         };
         server.wait_until_ready().await;
         server.register(kdf).await;

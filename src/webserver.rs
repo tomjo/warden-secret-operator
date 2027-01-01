@@ -171,7 +171,7 @@ mod tests {
         tokio::spawn(async move { serve(listener, None).await });
 
         let url = format!("http://{address}/crdconvert");
-        let body = post_conversion(&reqwest::Client::new(), &url).await;
+        let body = post_conversion(&crate::test_client::builder().build().unwrap(), &url).await;
         assert_eq!(body["response"]["uid"], "u1");
     }
 
@@ -188,9 +188,8 @@ mod tests {
 
         // Trusts only this certificate, so another one would fail the request.
         let certificate = reqwest::Certificate::from_pem(generated.cert.pem().as_bytes()).unwrap();
-        let client = reqwest::Client::builder()
-            .tls_built_in_root_certs(false)
-            .add_root_certificate(certificate)
+        let client = crate::test_client::builder()
+            .tls_certs_only([certificate])
             .build()
             .unwrap();
         let url = format!("https://localhost:{}/crdconvert", address.port());

@@ -47,6 +47,8 @@ mod events;
 mod logging;
 mod pauses;
 mod secret;
+#[cfg(test)]
+mod test_client;
 mod vault;
 mod webserver;
 

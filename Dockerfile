@@ -1,6 +1,6 @@
 # The build stages run on the machine that builds and cross-compile when the target is another architecture.
 # Keep the Rust version the same as in rust-toolchain.toml.
-FROM --platform=$BUILDPLATFORM rust:1.98.1-slim-trixie@sha256:4cd829461bd5c4d511c32e269da9cb8929223b666519d8004e35fc8d1d771ab7 AS rust
+FROM --platform=$BUILDPLATFORM rust:1.101.0-slim-trixie@sha256:80ef3a39857119e38e07dec5b547e64e0834a0454a94786fd3b4addf82d18f97 AS rust
 
 # One stage per architecture, because the names differ. On a machine of the same architecture these are the normal
 # compiler and target.

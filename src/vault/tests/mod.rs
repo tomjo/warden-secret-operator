@@ -357,7 +357,7 @@ fn an_organization_with_an_invalid_key_is_left_out() {
     use rsa::pkcs8::EncodePrivateKey;
 
     let user_keys = random_key();
-    let private_key = rsa::RsaPrivateKey::new(&mut rand_08::rngs::OsRng, 2048).unwrap();
+    let private_key = rsa::PrivateKey::new(&mut rand::rng(), 2048).unwrap();
     let protected_private_key =
         vaultwarden::encrypt(private_key.to_pkcs8_der().unwrap().as_bytes(), &user_keys);
     let organizations = [

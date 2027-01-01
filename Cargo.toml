@@ -1,7 +1,6 @@
 [package]
 name = "warden-secret-operator"
 edition = "2021"
-rust-version = "1.95"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
@@ -20,7 +19,7 @@ serde_json = "1"
 schemars = "1"
 
 # Bitwarden/Vaultwarden client, pinned to a commit of the `enhanced` branch
-rbw = { git = "https://github.com/rylos/rbw", rev = "7280f06c238fbf2164d6a4d51b31c595bbf02102", default-features = false }
+rbw = { git = "https://github.com/rylos/rbw", rev = "45f14ec208f4a208eedeb6672baf46d88c545290", default-features = false }
 rustix = { version = "1", features = ["process"] }
 uuid = { version = "1", features = ["v4"] }
 
@@ -37,10 +36,11 @@ strip = true
 
 [dev-dependencies]
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls-manual-roots"] }
-# For creating test accounts, with the versions that rbw uses
-rand_08 = { package = "rand", version = "0.8" }
-rsa = "0.9"
-sha1 = "0.10"
+reqwest = { version = "0.13", default-features = false, features = ["json", "multipart", "rustls-no-provider"] }
+# For creating test accounts
+rand = "0.10"
+rsa = "0.10"
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
+sha1 = "0.11"
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
